@@ -1,3 +1,4 @@
+import copy
 import math
 import os
 
@@ -10,11 +11,13 @@ from matplotlib.collections import LineCollection
 
 from PySide6.QtWidgets import (QVBoxLayout, QWidget, QDialog, QHBoxLayout,
                              QToolButton, QLabel, QFileDialog, QComboBox,
-                             QCheckBox, QSlider, QMessageBox)
+                             QCheckBox, QSlider, QMessageBox, QSpinBox, QInputDialog, QDoubleSpinBox, QFormLayout, QLineEdit,
+                             QDialogButtonBox, QPushButton, QColorDialog)
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 from Bio import Phylo
-from Bio.Phylo.Consensus import majority_consensus
+from Bio.Phylo.BaseTree import Clade, Tree
+from collections import Counter
 
 from phyml_core.i18n import _t
 from phyml_core.utils import resource_path
@@ -28,9 +31,45 @@ def canonical_split(clade, all_names, anchor):
     return side if anchor not in side else frozenset(all_names - side)
 
 
+def synchronize_axes(axes):
+    # Match the fraction of the full view, preserving each tree's own distance units.
+    for dim in ('x', 'y'):
+        limits = [getattr(ax, 'get_' + dim + 'lim')() for ax in axes]
+        for i, ax in enumerate(axes):
+            def sync(source, i=i, dim=dim, limits=limits):
+                lo, hi = limits[i]
+                other_lo, other_hi = limits[1-i]
+                if lo != hi:
+                    a, b = getattr(source, 'get_' + dim + 'lim')()
+                    factor = (other_hi - other_lo) / (hi - lo)
+                    getattr(axes[1-i], 'set_' + dim + 'lim')(other_lo + (a-lo)*factor,
+                                                           other_lo + (b-lo)*factor, emit=False)
+            ax.callbacks.connect(dim + 'lim_changed', sync)
+
+
+def taxa(tree):
+    names = [t.name for t in tree.get_terminals()]
+    if not all(names) or len(set(names)) != len(names):
+        raise ValueError(_t('invalid_taxa'))
+    return set(names)
+
+
+def support_value(clade, scale):
+    if clade.is_terminal():
+        return None
+    raw = clade.confidence if clade.confidence is not None else clade.name
+    try:
+        # IQ-TREE writes SH-aLRT/UFBoot, in that order.
+        values = str(raw).split('/')
+        value = float(values[0 if scale == 'sh' else -1])
+        return value * 100 if scale == 'fraction' else value
+    except (ValueError, TypeError):
+        return None
+
+
 def tree_splits(tree):
     """All non-trivial splits of an unrooted tree, canonically represented."""
-    names = {t.name for t in tree.get_terminals()}
+    names = taxa(tree)
     anchor = min(names)
     splits = set()
     for cl in tree.get_nonterminals():
@@ -40,12 +79,32 @@ def tree_splits(tree):
     return splits
 
 
+def consensus_tree(trees, cutoff):
+    # Count unrooted splits by taxon name. Input traversal orders can differ.
+    names = taxa(trees[0])
+    counts = Counter()
+    for tree in trees:
+        if taxa(tree) != names:
+            raise ValueError(_t('invalid_taxa'))
+        counts.update(tree_splits(tree))
+    groups = {frozenset([name]): Clade(name=name) for name in sorted(names)}
+    for side in sorted(counts, key=lambda group: (len(group), sorted(group))):
+        count = counts[side]
+        if 2 * count <= len(trees) or 100 * count < cutoff * len(trees):
+            continue
+        children = [key for key in groups if key <= side]
+        groups[side] = Clade(confidence=100 * count / len(trees),
+                             clades=[groups.pop(key) for key in children])
+    return Tree(root=Clade(clades=list(groups.values())), rooted=False)
+
+
 def rf_distance(tree_a, tree_b):
     """Robinson–Foulds distance and its normalized value [0..1]."""
+    if taxa(tree_a) != taxa(tree_b):
+        raise ValueError(_t('invalid_taxa'))
     a, b = tree_splits(tree_a), tree_splits(tree_b)
-    raw = len(a ^ b) // 2
-    n = len(tree_a.get_terminals())
-    norm = min(1.0, raw / (n - 3)) if n > 3 else 0.0
+    raw = len(a ^ b)
+    norm = raw / (len(a) + len(b)) if a or b else 0.0
     return raw, norm
 
 
@@ -72,6 +131,7 @@ class TreeViewerWidget(QWidget):
         self.show_supports = True
         self.threshold = 0          # 0 = highlighting off
         self.show_grid = True
+        self.plot_style = dict(line=1.5, support=7, dpi=300, title='', ink='', accent='', paper=False, italic=False)
         self.outgroup = None
         self._collapsed = set()     # frozensets of terminal names
         self._coords = None         # (tree, coords) of the last render
@@ -100,7 +160,10 @@ class TreeViewerWidget(QWidget):
         for w in (self.btn_home, self.btn_zoom, self.btn_pan, self.btn_save):
             tools.addWidget(w)
         tools.addStretch(1)
-        tools.addWidget(QLabel(_t("tree_tool_label")))
+        self.edit_style = QToolButton()
+        self.edit_style.setText(_t('style'))
+        self.edit_style.clicked.connect(self._style_dialog)
+        tools.addWidget(self.edit_style)
         tools.addWidget(self.mode_label)
         layout.addLayout(tools)
 
@@ -127,6 +190,7 @@ class TreeViewerWidget(QWidget):
             lambda on: (setattr(self, 'show_grid', on), self._rerender()))
         self.outgroup_combo = QComboBox()
         self.outgroup_combo.setMinimumWidth(110)
+        self.outgroup_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.outgroup_combo.currentIndexChanged.connect(self._outgroup_changed)
         self.btn_consensus = QToolButton(); self.btn_consensus.setText(_t("btn_consensus"))
         self.btn_consensus.clicked.connect(self._consensus)
@@ -140,6 +204,28 @@ class TreeViewerWidget(QWidget):
         opts.addWidget(self.threshold_slider)
         opts.addWidget(self.chk_grid)
         opts.addStretch(1)
+        layout.addLayout(opts)
+        opts = QHBoxLayout()
+        self.scale_combo = QComboBox()
+        for label, key in [('% / UFBoot', 'percent'), ('0–1', 'fraction'), ('SH-aLRT', 'sh'),
+                           (_t('raw_stat'), 'statistic')]:
+            self.scale_combo.addItem(label, key)
+        self.scale_combo.currentIndexChanged.connect(self._scale_changed)
+        self.font_size = QSpinBox()
+        self.font_size.setRange(5, 28)
+        self.font_size.setValue(8)
+        self.font_size.setSuffix(' pt')
+        self.rotation = QSpinBox()
+        self.rotation.setRange(-180, 180)
+        self.rotation.setSuffix('°')
+        for widget in (self.font_size, self.rotation):
+            widget.valueChanged.connect(self._rerender)
+        tools.insertWidget(4, self.font_size)
+        tools.insertWidget(5, self.rotation)
+        self.scale_combo.setMaximumWidth(145)
+        self.scale_combo.setToolTip(_t('scale_tip'))
+        opts.addWidget(self.scale_combo)
+        self.canvas.setToolTip(_t('clade_tip'))
         opts.addWidget(QLabel(_t("tree_outgroup")))
         opts.addWidget(self.outgroup_combo)
         opts.addWidget(self.btn_consensus)
@@ -167,19 +253,69 @@ class TreeViewerWidget(QWidget):
         self.nav.home()
         self._sync_tools()
 
+    def _style_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(_t('style'))
+        form = QFormLayout(dialog)
+        options = dict(self.plot_style)
+        title = QLineEdit(options['title'])
+        title.setPlaceholderText(self.tree_title)
+        form.addRow(_t('tree_title'), title)
+        controls = {}
+        for key, low, high in [('line', .25, 8), ('support', 5, 28), ('dpi', 72, 1200)]:
+            control = QDoubleSpinBox() if key == 'line' else QSpinBox()
+            control.setRange(low, high)
+            control.setSingleStep(.25 if key == 'line' else 1)
+            control.setValue(options[key])
+            controls[key] = control
+            form.addRow(_t('style_' + key), control)
+        for key in ('paper', 'italic'):
+            box = QCheckBox(_t('style_' + key))
+            box.setChecked(options[key])
+            controls[key] = box
+            form.addRow(box)
+        for key in ('ink', 'accent'):
+            button = QPushButton(options[key] or _t('rx_auto'))
+            def choose(checked=False, key=key, button=button):
+                color = QColorDialog.getColor(parent=dialog)
+                if color.isValid():
+                    options[key] = color.name()
+                    button.setText(color.name())
+            button.clicked.connect(choose)
+            form.addRow(_t('style_' + key), button)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.Reset)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        def reset():
+            self.plot_style = dict(line=1.5, support=7, dpi=300, title='', ink='', accent='', paper=False, italic=False)
+            dialog.reject()
+            self._rerender()
+        buttons.button(QDialogButtonBox.Reset).clicked.connect(reset)
+        form.addRow(buttons)
+        if dialog.exec():
+            for key, control in controls.items():
+                options[key] = control.isChecked() if isinstance(control, QCheckBox) else control.value()
+            self.plot_style = dict(options, title=title.text())
+            self._rerender()
+
     def _export(self):
         path, sel = QFileDialog.getSaveFileName(
             self, _t("tree_export"),
             os.path.splitext(os.path.basename(self.tree_path or 'tree'))[0],
-            "PNG (*.png);;SVG (*.svg);;PDF (*.pdf)")
+            "PNG (*.png);;SVG (*.svg);;PDF (*.pdf);;Newick (*.nwk)")
         if not path:
             return
         ext = sel.strip('()').split('*.')[-1].rstrip(')')
         if not path.lower().endswith('.' + ext):
             path += '.' + ext
         try:
-            self.figure.savefig(path, dpi=200, bbox_inches='tight',
-                                facecolor=self._bg)
+            if ext == 'nwk':
+                if self.tree is not None:
+                    Phylo.write(self._prep_tree(), path, 'newick', format_branch_length='%.15g',
+                                format_confidence='%.15g')
+                return
+            self.figure.savefig(path, dpi=self.plot_style['dpi'], bbox_inches='tight',
+                                facecolor=self.figure.get_facecolor())
         except Exception as e:
             QMessageBox.warning(self, _t("tree_export"), str(e))
 
@@ -196,6 +332,24 @@ class TreeViewerWidget(QWidget):
             self.layout = name
             self._rerender()
 
+    def _scale_changed(self):
+        enabled = self.scale_combo.currentData() != 'statistic'
+        self.threshold_slider.setEnabled(enabled)
+        if not enabled:
+            self.threshold_slider.setValue(0)
+        self._rerender()
+
+    def clear_tree(self):
+        self.tree = self._coords = None
+        self.tree_title = self.tree_path = ''
+        self.plot_style['title'] = ''
+        self._collapsed.clear()
+        self._fill_outgroup_combo()
+        self.nav.update()
+        self._leaf_order = []
+        self.figure.set_facecolor(self._bg)
+        self._draw_empty_hint()
+
     def _threshold_changed(self, value):
         self.threshold = value
         self.threshold_label.setText(_t("tree_threshold").format(value))
@@ -210,6 +364,7 @@ class TreeViewerWidget(QWidget):
 
     def load_tree(self, tree_path):
         try:
+            self.clear_tree()
             self.tree = Phylo.read(tree_path, "newick")
             self.tree_path = tree_path
             self.tree_title = os.path.basename(tree_path)
@@ -221,6 +376,7 @@ class TreeViewerWidget(QWidget):
             self._draw_error(e)
 
     def load_tree_object(self, tree, title):
+        self.clear_tree()
         self.tree = tree
         self.tree_path = ""
         self.tree_title = title
@@ -251,7 +407,11 @@ class TreeViewerWidget(QWidget):
             trees = list(Phylo.parse(path, 'newick'))
             if not trees:
                 raise ValueError("no trees in file")
-            cons = majority_consensus(trees)
+            cutoff, ok = QInputDialog.getInt(self, _t('btn_consensus'), _t('consensus_cutoff'), 50, 50, 100)
+            if not ok:
+                return
+            cons = consensus_tree(trees, cutoff)
+            self.scale_combo.setCurrentIndex(0)
             self.load_tree_object(cons, _t("consensus_from").format(len(trees)))
         except Exception as e:
             QMessageBox.warning(self, _t("btn_consensus"), str(e))
@@ -264,8 +424,47 @@ class TreeViewerWidget(QWidget):
         if not b_path:
             return
         try:
-            raw, norm = rf_distance(Phylo.read(a_path, 'newick'), Phylo.read(b_path, 'newick'))
-            QMessageBox.information(self, _t("rf_title"), _t("rf_result").format(raw, int(round(norm * 100))))
+            trees = [Phylo.read(p, 'newick') for p in (a_path, b_path)]
+            raw, norm = rf_distance(*trees)
+            dialog = QDialog(self)
+            dialog.resize(1000, 670)
+            dialog.setWindowTitle(_t('rf_title'))
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(QLabel(_t('rf_result').format(raw, norm)))
+            shared = QCheckBox(_t('common_only'))
+            layout.addWidget(shared)
+            canvas = FigureCanvas(Figure())
+            toolbar = NavigationToolbar2QT(canvas, dialog)
+            layout.addWidget(toolbar)
+            layout.addWidget(canvas)
+            names = taxa(trees[0])
+            common = tree_splits(trees[0]) & tree_splits(trees[1])
+
+            def draw():
+                canvas.figure.clear()
+                toolbar.update()
+                axes = []
+                for i, (source, path) in enumerate(zip(trees, (a_path, b_path))):
+                    tree = copy.deepcopy(source)
+                    tree.root_with_outgroup(min(names))
+                    tree.ladderize()
+                    ax = canvas.figure.add_subplot(1, 2, i + 1)
+                    axes.append(ax)
+                    for cl in tree.find_clades(order='postorder'):
+                        side = canonical_split(cl, names, min(names))
+                        unique = 1 < len(side) < len(names)-1 and side not in common
+                        cl.color = ('#d44840', '#1866cf')[i] if unique else '#667587'
+                    if shared.isChecked():
+                        tree.collapse_all(lambda c: c.color.to_hex() != '#667587')
+                    Phylo.draw(tree, axes=ax, do_show=False, show_confidence=False)
+                    ax.set_title(os.path.basename(path))
+                    ax.set_axis_off()
+                synchronize_axes(axes)
+                canvas.figure.tight_layout()
+                canvas.draw_idle()
+            shared.toggled.connect(draw)
+            draw()
+            dialog.exec()
         except Exception as e:
             QMessageBox.warning(self, _t("rf_title"), str(e))
 
@@ -281,10 +480,22 @@ class TreeViewerWidget(QWidget):
         self._rerender()
 
     def _on_click(self, event):
-        if event.dblclick and event.inaxes == self.ax and self._coords:
+        if (event.dblclick or event.button == 3) and event.inaxes == self.ax and self._coords:
             clade_names = self._clade_at(event.xdata, event.ydata)
             if clade_names and 1 < len(clade_names) < len(self._leaf_order):
-                self.collapse_clade(clade_names)
+                if event.button == 3:
+                    tree, coords = self._coords
+                    clade = tree.common_ancestor(list(clade_names))
+                    points = [coords[id(c)] for c in clade.find_clades() if id(c) in coords]
+                    if self.layout == 'circle':
+                        points = [(r * math.cos(a), r * math.sin(a)) for r, a in points]
+                    self.nav.push_current()
+                    for values, setter in zip(zip(*points), (self.ax.set_xlim, self.ax.set_ylim)):
+                        pad = max((max(values) - min(values)) * .2, 1e-6)
+                        setter(min(values)-pad, max(values)+pad)
+                    self.canvas.draw_idle()
+                else:
+                    self.collapse_clade(clade_names)
 
     # ---------- layout computation ----------
 
@@ -292,8 +503,16 @@ class TreeViewerWidget(QWidget):
         t = self.tree
         if self.outgroup:
             try:
-                t = self.tree.copy()
+                t = copy.deepcopy(self.tree)
+                names = taxa(t)
+                anchor = min(names)
+                labels = {}
+                for cl in t.get_nonterminals():
+                    if cl is not t.root and (cl.confidence is not None or cl.name):
+                        labels[canonical_split(cl, names, anchor)] = (cl.confidence, cl.name)
                 t.root_with_outgroup(self.outgroup)
+                for cl in t.get_nonterminals():
+                    cl.confidence, cl.name = labels.get(canonical_split(cl, names, anchor), (None, None))
             except Exception:
                 t = self.tree
         return t
@@ -324,7 +543,11 @@ class TreeViewerWidget(QWidget):
         ang_of = {id(cl): (i + 0.5) / m * 2 * 3.141592653589793
                   for i, cl in enumerate(display_leaves)}
 
+        unit_edges = not any(c.branch_length for c in tree.find_clades())
+
         def depth(cl, parent_d):
+            if unit_edges:
+                return parent_d + int(cl is not tree.root)
             return parent_d + (cl.branch_length or 0.0)
 
         coords = {}      # id(clade) -> (x, y) or (r, ang)
@@ -397,20 +620,19 @@ class TreeViewerWidget(QWidget):
         tree = self._prep_tree()
         coords, max_x, display_leaves = self._compute_layout(tree)
         self._coords = (tree, coords)
-        text, accent, bg = self._text, self._accent, self._bg
+        text = self.plot_style['ink'] or ('#18232b' if self.plot_style['paper'] else self._text)
+        accent = self.plot_style['accent'] or self._accent
+        bg = '#ffffff' if self.plot_style['paper'] else self._bg
+        self.figure.set_facecolor(bg)
+        self.ax.set_facecolor(bg)
         faint = '#9AA0A6'
         grid_c = '#AEB4BB'
 
         def support_of(cl):
-            if cl.confidence is not None:
-                return float(cl.confidence)
-            try:
-                return float(cl.name)
-            except (TypeError, ValueError):
-                return None
+            return support_value(cl, self.scale_combo.currentData())
 
         def fmt_support(s):
-            return f"{s:.0f}" if s >= 1 else f"{s:.2f}"
+            return f"{s:.5g}"
 
         def edge_color(cl):
             s = support_of(cl)
@@ -474,7 +696,7 @@ class TreeViewerWidget(QWidget):
             y_min, y_max = -lim, lim
         else:
             y_min, y_max = min(ys), max(ys)
-        if self.show_grid:
+        if self.show_grid and any(c.branch_length for c in tree.find_clades()):
             import matplotlib.patches as mpatches
             for t in ticks:
                 if circ:
@@ -493,7 +715,7 @@ class TreeViewerWidget(QWidget):
                              fontsize=7, color=faint, ha='center', va='top')
 
         self.ax.add_collection(LineCollection(segments, colors=colors,
-                                              linewidths=1.5, zorder=2))
+                                              linewidths=self.plot_style['line'], zorder=2))
 
         # ---- leaf labels ----
         leaf_anchors = []
@@ -502,11 +724,11 @@ class TreeViewerWidget(QWidget):
             if circ:
                 lx, ly = (x + max_x * 0.025) * math.cos(a), (x + max_x * 0.025) * math.sin(a)
                 ha = 'left' if math.cos(a) >= 0 else 'right'
-                self.ax.text(lx, ly, cl.name or '', fontsize=8, color=text,
+                self.ax.text(lx, ly, cl.name or '', fontsize=self.font_size.value(), rotation=self.rotation.value(), fontstyle='italic' if self.plot_style['italic'] else 'normal', color=text,
                              ha=ha, va='center', zorder=4)
             else:
                 lx = x + max_x * 0.012
-                self.ax.text(lx, a, cl.name or '', fontsize=8.5,
+                self.ax.text(lx, a, cl.name or '', fontsize=self.font_size.value(), rotation=self.rotation.value(), fontstyle='italic' if self.plot_style['italic'] else 'normal',
                              color=text, va='center', zorder=4)
                 leaf_anchors.append((lx, a))
 
@@ -523,7 +745,8 @@ class TreeViewerWidget(QWidget):
                         yy = py_ + 0.5
                 placed.append((x, yy))
                 strong = self.threshold > 0 and s >= self.threshold
-                self.ax.text(x, yy + 0.14, fmt_support(s), fontsize=7,
+                label = cl.name if cl.name and '/' in cl.name else fmt_support(s)
+                self.ax.text(x, yy + 0.14, label, fontsize=self.plot_style['support'],
                              color=accent if strong else text, style='italic',
                              ha='center', va='bottom', zorder=5,
                              bbox=dict(boxstyle='round,pad=0.12', fc=bg,
@@ -538,7 +761,7 @@ class TreeViewerWidget(QWidget):
             pad_x = max_x * 0.45 if display_leaves else max_x * 0.05
             self.ax.set_xlim(-max_x * 0.02, max_x + pad_x)
             self.ax.set_ylim(y_min - 1.2, y_max + 0.9)
-        self.ax.set_title(self.tree_title, fontsize=10, pad=10, color=text)
+        self.ax.set_title(self.plot_style['title'] or self.tree_title, fontsize=10, pad=10, color=text)
         self.figure.tight_layout()
         self.canvas.draw_idle()
 

@@ -9,6 +9,8 @@ PRESET_KEYS = ('datatype', 'model', 'support_method', 'bootstrap_replicates',
                'freq', 'tstv', 'pinv', 'classes', 'gamma', 'search',
                'optimize', 'parsimony', 'engine')
 
+RAXML_KEYS = ('raxml_seed', 'raxml_start', 'raxml_count', 'raxml_metric', 'raxml_search')
+
 BUILTIN = {
     'preset_builtin_screen': {
         'datatype': 'nt', 'model': 'HKY85', 'support_method': '-4',
@@ -25,12 +27,12 @@ BUILTIN = {
 
 def extract(params: dict) -> dict:
     """The part of params that a preset stores: PRESET_KEYS that params has."""
-    return {k: params[k] for k in PRESET_KEYS if k in params}
+    return {k: params[k] for k in PRESET_KEYS + RAXML_KEYS if k in params}
 
 
 def apply(preset: dict, params: dict) -> dict:
     """A copy of params with the PRESET_KEYS of preset laid over it (the engine included).
     A preset saved without an engine leaves the current engine alone."""
     out = copy.deepcopy(params)
-    out.update({k: preset[k] for k in PRESET_KEYS if k in preset})
+    out.update({k: preset[k] for k in PRESET_KEYS + RAXML_KEYS if k in preset})
     return out

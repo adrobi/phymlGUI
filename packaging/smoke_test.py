@@ -4,7 +4,7 @@
     python packaging/smoke_test.py --package dist/phymlGUI-2.0.0-x86_64.AppImage --version 2.0.0 --mpi
 
 Checks: --version; a CLI run on unaligned FASTA with the bundled MUSCLE and serial
-PhyML; a CLI run with IQ-TREE; optionally an MPI PhyML run (Linux, OpenMPI from
+PhyML; CLI runs with IQ-TREE and RAxML-NG, optionally an MPI PhyML run (Linux, OpenMPI from
 PATH); the window opens offscreen and closes. Settings go to a temporary folder.
 """
 import argparse
@@ -51,7 +51,7 @@ def _analysis(cli, env, work, name, overlay):
     with open(config, 'w', encoding='utf-8') as f:
         json.dump(overlay, f)
     code, out = _run([*cli, '--file', fasta, '--config', config], env)
-    trees = [f for f in os.listdir(folder) if f.endswith(('_phyml_tree.txt', '.treefile'))]
+    trees = [f for f in os.listdir(folder) if f.endswith(('_phyml_tree.txt', '.treefile', '.raxml.support'))]
     return code == 0 and bool(trees), out
 
 
@@ -77,7 +77,9 @@ def main(argv=None):
             # bootstrap without MPI needs the serial build, which only the AppImage bundles
             ('phyml', dict(base, engine='phyml', support_method='-4') if args.package.endswith('.zip')
              else dict(base, engine='phyml', support_method='bootstrap', bootstrap_replicates='4')),
-            ('iqtree', dict(base, engine='iqtree', model='MFP', support_method='-4')),
+            ('iqtree', dict(base, engine='iqtree', model='MFP', support_method='both', bootstrap_replicates='1000')),
+            ('raxml', dict(base, engine='raxml', model='GTR+G', support_method='bootstrap',
+                           bootstrap_replicates='10')),
         ]
         if args.mpi:
             checks.append(('phyml-mpi', dict(base, engine='phyml', use_mpi=True,

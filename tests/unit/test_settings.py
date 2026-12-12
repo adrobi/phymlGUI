@@ -10,6 +10,7 @@ from phyml_core.paths import CONFIG_NAME, HISTORY_NAME, AppPaths
 
 def test_defaults_match_the_window_config_keys():
     expected = {
+        'raxml_path': '', 'check_updates': False, 'tree_layout': 'rect',
         'engine': 'phyml', 'iqtree_path': '', 'phyml_path': '', 'mpirun_path': 'mpiexec',
         'muscle_path': '', 'datatype': 'nt', 'model': 'HKY85', 'support_method': 'bootstrap',
         'bootstrap_replicates': '100', 'use_mpi': False, 'mpi_np': '', 'freq': 'default',
@@ -19,7 +20,7 @@ def test_defaults_match_the_window_config_keys():
     }
     assert settings.DEFAULTS == expected
     assert settings.SCHEMA_VERSION == 2
-    assert settings.PATH_KEYS == ('phyml_path', 'iqtree_path', 'muscle_path', 'mpirun_path')
+    assert settings.PATH_KEYS == ('phyml_path', 'iqtree_path', 'raxml_path', 'muscle_path', 'mpirun_path')
 
 
 def test_load_missing_file_returns_defaults(tmp_path):

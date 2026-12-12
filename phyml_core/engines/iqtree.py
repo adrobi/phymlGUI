@@ -1,4 +1,5 @@
 """The IQ-TREE engine: argv, validation, outputs and the stats parser (no Qt)."""
+import math
 import os
 import re
 from typing import Dict, List, Tuple, Union
@@ -16,6 +17,13 @@ EXECUTABLE_BASES = ('iqtree2',)
 UFBOOT_MIN_REPLICATES = 1000
 
 
+def _finite(value):
+    try:
+        return math.isfinite(float(value))
+    except (ValueError, TypeError):
+        return False
+
+
 def parse_iqtree_stats(stats_path: str) -> dict:
     """Parse key values from an IQ-TREE .iqtree report into a dict."""
     try:
@@ -26,7 +34,23 @@ def parse_iqtree_stats(stats_path: str) -> dict:
     def grab(pattern):
         m = re.search(pattern, content)
         return m.group(1) if m else ""
+    models = []
+    for line in content.splitlines():
+        parts = line.split()
+        if len(parts) == 11 and parts[3] in ('+', '-') and parts[6] in ('+', '-') and parts[9] in ('+', '-'):
+            models.append(dict(zip(('model', 'lnL', 'AIC', 'AICc', 'BIC', 'wAIC', 'wAICc', 'wBIC'),
+                                   [parts[i] for i in (0, 1, 2, 5, 8, 4, 7, 10)])))
+    for criterion in ('AIC', 'AICc', 'BIC'):
+        scores = [float(row[criterion]) for row in models if _finite(row[criterion])]
+        if scores:
+            best = min(scores)
+            for row in models:
+                if _finite(row[criterion]):
+                    row['d' + criterion] = round(float(row[criterion]) - best, 8)
     return {
+        'models': models,
+        'k': grab(r'Number of free parameters .*?:\s*(\d+)'),
+        **{key: grab(r'\(' + key + r'\) score:\s*([-\d.]+)') for key in ('AIC', 'AICc', 'BIC')},
         'model': grab(r'Best-fit model according to \w+:\s*(\S+)') or grab(r'Model of substitution:\s*(\S+)'),
         'taxa': grab(r'Input data:\s*(\d+) sequences'),
         'lnL': grab(r'Log-likelihood of the tree:\s*(-?[\d.]+)'),
@@ -68,7 +92,7 @@ class IqTree(Engine):
             if not ok:
                 issues.append(Issue('error', 'val_not_number', (name, value)))
 
-        if param_text(params, 'support_method', 'bootstrap') == 'bootstrap':
+        if param_text(params, 'support_method', 'bootstrap') in ('bootstrap', 'both'):
             # below 1000 is valid input: normalize() raises it
             value = param_text(params, 'bootstrap_replicates', '1000')
             check('bootstrap_replicates', value, positive_int(value))
@@ -79,7 +103,7 @@ class IqTree(Engine):
 
     def normalize(self, params: dict) -> Tuple[dict, List[Issue]]:
         normalized, notes = dict(params), []
-        if param_text(params, 'support_method', 'bootstrap') == 'bootstrap':
+        if param_text(params, 'support_method', 'bootstrap') in ('bootstrap', 'both'):
             requested = param_text(params, 'bootstrap_replicates', '1000')
             replicates = ufboot_replicates(requested)
             if replicates != requested:
@@ -95,10 +119,10 @@ class IqTree(Engine):
                 '-m', param_text(params, 'model', 'MFP'),
                 '-T', param_text(params, 'mpi_np', '2')]
         support = param_text(params, 'support_method', 'bootstrap')
-        if support == 'bootstrap':
+        if support in ('bootstrap', 'both'):
             # normalize() reports a raised count; this keeps the argv valid even without it
             argv += ['-B', ufboot_replicates(param_text(params, 'bootstrap_replicates', '1000'))]
-        elif support.startswith('-'):
+        if support == 'both' or support.startswith('-'):
             argv += ['--alrt', '1000']  # aLRT branch support
         return argv
 

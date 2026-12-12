@@ -46,7 +46,7 @@ def test_identity():
 
 
 def test_registry_keys():
-    assert list(ENGINES) == ['phyml', 'iqtree']
+    assert list(ENGINES) == ['phyml', 'iqtree', 'raxml']
     assert isinstance(ENGINES['phyml'], PhyML) and isinstance(ENGINES['iqtree'], IqTree)
     assert all(engine.key == key for key, engine in ENGINES.items())
 

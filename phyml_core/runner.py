@@ -7,6 +7,7 @@ stops the whole process tree of the current step, and the files not finished yet
 'cancelled'.
 """
 import os
+import tempfile
 import signal
 import subprocess
 import threading
@@ -136,6 +137,11 @@ class PipelineRunner:
                 proc = self._proc
                 running = proc is not None and proc.poll() is None
             if running:
+                if os.name == 'posix':
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        return
                 kill_process_tree(proc.pid)
         except Exception:
             pass
@@ -201,12 +207,24 @@ class PipelineRunner:
         records = alignment.read_fasta(fasta)   # AlignmentError: empty or not FASTA
         if all(len(rec.seq) == 0 for rec in records):   # headers only
             raise _FileFailed(_t('err_crit').format(_t('err_empty')))
-        source = fasta
-        if alignment.is_aligned(records):
+        aligned = alignment.is_aligned(records)
+        target = fasta if aligned else alignment.aligned_path(fasta)
+        phylip = alignment.phylip_path(target)
+        outputs = engine.outputs(phylip)
+        existing = [phylip, outputs.tree, outputs.stats, outputs.boot_trees, outputs.log]
+        if engine.key == 'raxml':
+            existing.extend([phylip + '.raxml.support', phylip + '.raxml.supportTBE'])
+        if not aligned:
+            existing.append(target)
+        if any(path and os.path.lexists(path) for path in existing):
+            folder = tempfile.mkdtemp(prefix='phymlgui-', dir=os.path.dirname(os.path.abspath(fasta)))
+            target = os.path.join(folder, os.path.basename(target))
+        source = target
+        if aligned:
             self._log('success', _t('seq_aligned'))
         else:
             self._log('system', _t('diff_len'))
-            source = self._align(fasta)
+            source = self._align(fasta, target)
             records = alignment.read_fasta(source)
         if self._cancelled.is_set():
             raise _Cancelled('cancel_analysis')
@@ -216,18 +234,11 @@ class PipelineRunner:
         self._log('success', _t('conv_success').format(phylip))
         return self._analyse(engine, phylip)
 
-    def _align(self, fasta: str) -> str:
+    def _align(self, fasta: str, aligned: str) -> str:
         """Run MUSCLE (version 5 syntax, then version 3); returns the aligned file."""
         muscle = self._paths.find_tool(self._params.get('muscle_path') or '', tuple(utils.exe_name(b) for b in MUSCLE_BASES))
         if not muscle or not os.path.isfile(muscle):
             raise _FileFailed(_t('err_muscle'))
-        aligned = alignment.aligned_path(fasta)
-        if os.path.exists(aligned):
-            try:
-                os.remove(aligned)
-            except OSError as e:
-                raise _FileFailed(_t('err_del').format(e)) from e
-            self._log('system', _t('del_old'))
         launcher = Native()
         code = self._execute(launcher.wrap([muscle, '-align', fasta, '-output', aligned]),
                              'cancel_align', show_output=False)
@@ -266,13 +277,17 @@ class PipelineRunner:
         code = self._execute(argv, 'cancel_analysis', show_output=True)
         if code != 0:
             raise _FileFailed(_t('err_engine_exit').format(engine.name, code))
-        if not os.path.isfile(outputs.tree):
-            raise _FileFailed(_t('err_no_tree').format(engine.name, outputs.tree))
+        tree = outputs.tree
+        if engine.key == 'raxml' and params.get('support_method', 'bootstrap') == 'bootstrap':
+            tree = phylip + ('.raxml.supportTBE' if params.get('raxml_metric') == 'tbe' else '.raxml.support')
+        if not os.path.isfile(tree):
+            raise _FileFailed(_t('err_no_tree').format(engine.name, tree))
         self._log('success', _t('success_pipe'))
         parsed = engine.parse_stats(outputs) or {}
         stats = {key: parsed.get(key, '') for key in STAT_KEYS}
         self._log('success', _t('stats_summary').format(*(stats[k] or 'n/a' for k in STAT_KEYS)))
-        return outputs.tree, stats
+        stats.update({k: parsed[k] for k in ('AIC', 'AICc', 'BIC', 'k', 'models') if parsed.get(k)})
+        return tree, stats
 
     def _execute(self, argv: List[str], cancel_key: str, show_output: bool) -> int:
         """Run a program to its end and return its exit code; its output goes to the log
@@ -282,7 +297,7 @@ class PipelineRunner:
                 raise _Cancelled(cancel_key)
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, errors='replace',
-                                    env=utils.child_env(),
+                                    env=utils.child_env(), start_new_session=os.name == 'posix',
                                     creationflags=_CREATION_FLAGS)
             self._proc = proc
         try:

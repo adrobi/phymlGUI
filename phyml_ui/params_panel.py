@@ -41,9 +41,10 @@ class ParamsPanel(QWidget):
         self.le_mpi_np = QLineEdit(str(default_np))
         self.le_mpi_np.setFixedWidth(50)
         mpi_hbox = QHBoxLayout(); mpi_hbox.addWidget(self.chk_use_mpi)
-        mpi_hbox.addWidget(QLabel(_t("lbl_mpi_np"))); mpi_hbox.addWidget(self.le_mpi_np)
+        self.thread_label = QLabel(_t("lbl_mpi_np")); mpi_hbox.addWidget(self.thread_label); mpi_hbox.addWidget(self.le_mpi_np)
         mpi_hbox.addStretch()
-        form_basic.addRow(_t("mode_mpi"), mpi_hbox)
+        self.mode_label = QLabel(_t("mode_mpi"))
+        form_basic.addRow(self.mode_label, mpi_hbox)
 
         self.cb_datatype = QComboBox()
         self.cb_datatype.addItem(_t("dt_nt"), "nt")
@@ -61,7 +62,28 @@ class ParamsPanel(QWidget):
 
         self.le_bootstrap_replicates = QLineEdit("100")
         form_basic.addRow(_t("lbl_boot"), self.le_bootstrap_replicates)
+        self.method_labels = [(form_basic.labelForField(field), key) for field, key in (
+            (self.cb_model, 'lbl_model'), (self.cb_datatype, 'lbl_dt'), (self.cb_support_method, 'lbl_supp'))]
         pv.addWidget(gb_model)
+        self.raxml_box = QGroupBox('RAxML-NG')
+        form = QFormLayout(self.raxml_box)
+        self.rx = {}
+        for key, values in [('raxml_start', ['auto', 'pars', 'rand']),
+                            ('raxml_search', ['adaptive', 'classic']),
+                            ('raxml_metric', ['fbp', 'tbe'])]:
+            combo = self.rx[key] = QComboBox()
+            for value in values:
+                combo.addItem(_t('rx_' + value), value)
+            combo.currentIndexChanged.connect(self._field_changed)
+            form.addRow(_t(key), combo)
+        for key, default in [('raxml_count', '1'), ('raxml_seed', '')]:
+            field = self.rx[key] = QLineEdit(default)
+            field.textChanged.connect(self._field_changed)
+            form.addRow(_t(key), field)
+        self.rx['raxml_seed'].setPlaceholderText(_t('rx_auto'))
+        self.rx['raxml_start'].currentIndexChanged.connect(self._toggle_bootstrap_input)
+        self.raxml_box.hide()
+        pv.addWidget(self.raxml_box)
 
         gb_evo = QGroupBox(_t("tab_evo"))
         form_model = QFormLayout(gb_evo)
@@ -72,6 +94,7 @@ class ParamsPanel(QWidget):
         self.le_pinv = QLineEdit("0.0"); form_model.addRow(_t("lbl_pinv"), self.le_pinv)
         self.le_classes = QLineEdit("4"); form_model.addRow(_t("lbl_classes"), self.le_classes)
         self.le_gamma = QLineEdit("e"); form_model.addRow(_t("lbl_gamma"), self.le_gamma)
+        self.phyml_groups = [gb_evo]
         pv.addWidget(gb_evo)
 
         gb_search = QGroupBox(_t("tab_search"))
@@ -85,7 +108,10 @@ class ParamsPanel(QWidget):
         form_tree.addRow(_t("lbl_opt"), self.cb_optimize)
         self.chk_parsimony = QCheckBox(_t("chk_pars"))
         form_tree.addRow(self.chk_parsimony)
+        self.phyml_groups.append(gb_search)
         pv.addWidget(gb_search)
+        for layout in (form_basic, form_model, form_tree, form):
+            layout.setRowWrapPolicy(QFormLayout.WrapLongRows)
         pv.addStretch(1)
 
         self.cb_datatype.currentIndexChanged.connect(self._datatype_changed)
@@ -106,6 +132,26 @@ class ParamsPanel(QWidget):
         self._engine = engine
         self._quiet += 1
         try:
+            phy = engine.key not in ('iqtree', 'raxml')
+            self.raxml_box.setVisible(engine.key == 'raxml')
+            for group in self.phyml_groups:
+                group.setVisible(phy)
+            self.chk_use_mpi.setVisible(phy)
+            self.mode_label.setText(_t('mode_mpi' if phy else 'threads'))
+            self.thread_label.setVisible(phy)
+            for label, key in self.method_labels:
+                label.setText(_t(key) if phy else _t(key).split(' (-')[0])
+            old = self.cb_support_method.currentData()
+            self.cb_support_method.clear()
+            self.cb_support_method.addItem('UFBoot' if engine.key == 'iqtree' else _t('supp_boot'), 'bootstrap')
+            if phy:
+                for n in ('1', '2', '4'):
+                    self.cb_support_method.addItem(_t('supp_alrt' + n), '-' + n)
+            elif engine.key == 'iqtree':
+                self.cb_support_method.addItem('SH-aLRT (1000)', '-4')
+                self.cb_support_method.addItem('SH-aLRT (1000) + UFBoot', 'both')
+            self.cb_support_method.addItem(_t('supp_none'), '0')
+            set_combo_by_data(self.cb_support_method, old)
             self._refill_models()
         finally:
             self._quiet -= 1
@@ -121,6 +167,8 @@ class ParamsPanel(QWidget):
         p['search'] = self.cb_search.currentData()
         p['optimize'] = self.cb_optimize.currentData()
         p['parsimony'] = self.chk_parsimony.isChecked()
+        if self._engine and self._engine.key == 'raxml':
+            p.update({k: w.currentData() if isinstance(w, QComboBox) else w.text() for k, w in self.rx.items()})
         return p
 
     def set_params(self, params: dict) -> None:
@@ -132,10 +180,19 @@ class ParamsPanel(QWidget):
                 self._refill_models()   # the old type's list would not hold the model
             for key in ('model', 'freq', 'support_method', 'search', 'optimize'):
                 if key in params:
-                    set_combo_by_data(self._combo(key), params[key])
+                    value = params[key]
+                    if key == 'support_method' and self._engine.key == 'iqtree' and value in ('-1', '-2'):
+                        value = '-4'
+                    set_combo_by_data(self._combo(key), value)
             for key in ('bootstrap_replicates', 'mpi_np', *_TEXTS):
                 if key in params:
                     self._edit(key).setText(params[key])
+            for key, widget in self.rx.items():
+                if key in params:
+                    if isinstance(widget, QComboBox):
+                        set_combo_by_data(widget, params[key])
+                    else:
+                        widget.setText(str(params[key]))
             if 'use_mpi' in params:
                 self.chk_use_mpi.setChecked(params['use_mpi'])
             if 'parsimony' in params:
@@ -168,8 +225,10 @@ class ParamsPanel(QWidget):
         self._field_changed()
 
     def _toggle_bootstrap_input(self):
-        is_bootstrap = self.cb_support_method.currentData() == "bootstrap"
+        is_bootstrap = self.cb_support_method.currentData() in ("bootstrap", "both")
         self.le_bootstrap_replicates.setEnabled(is_bootstrap)
+        self.rx['raxml_metric'].setEnabled(is_bootstrap)
+        self.rx['raxml_count'].setEnabled(self.rx['raxml_start'].currentData() != 'auto')
 
     def _field_changed(self, *args):
         if not self._quiet:

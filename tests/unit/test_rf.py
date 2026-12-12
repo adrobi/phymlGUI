@@ -13,7 +13,7 @@ def test_rf_identical_and_quartet_swap():
     t1 = _tree('(A,(B,(C,D)));')
     t2 = _tree('(A,(C,(B,D)));')
     assert rf_distance(t1, t1) == (0, 0.0)
-    assert rf_distance(t1, t2) == (1, 1.0)
+    assert rf_distance(t1, t2) == (2, 1.0)
 
 
 def test_tree_splits_count():
