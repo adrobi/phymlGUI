@@ -242,14 +242,14 @@ def test_muscle_falls_back_to_v3_syntax(tmp_path, paths):
     assert (tmp_path / 'a_aligned.fasta').is_file()
 
 
-def test_old_alignment_is_replaced(tmp_path, paths):
+def test_old_alignment_is_preserved(tmp_path, paths):
     fasta = write_fasta(tmp_path / 'a.fasta', UNALIGNED)
     (tmp_path / 'a_aligned.fasta').write_text('stale')
     rec = Recorder()
     result = make_runner([fasta], paths, rec, muscle_path=fake_muscle(tmp_path, 'copy')).run()
     assert result.files[0].status == 'ok', result.files[0].error
-    assert _t('del_old') in rec.texts('system')
-    assert (tmp_path / 'a_aligned.fasta').read_text().startswith('>A')
+    assert (tmp_path / 'a_aligned.fasta').read_text() == 'stale'
+    assert next(tmp_path.glob('phymlgui-*/a_aligned.fasta')).read_text().startswith('>A')
 
 
 def test_missing_muscle_fails_with_err_muscle(tmp_path, paths):

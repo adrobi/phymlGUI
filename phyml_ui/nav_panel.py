@@ -63,7 +63,9 @@ class NavPanel(QToolBox):
     def set_history(self, records: list) -> None:
         self.history_list.clear()
         for rec in records:
-            self.history_list.addItem(_t('hist_entry').format(
+            project = rec.get('project')
+            prefix = f'[{project}] ' if project else ''
+            self.history_list.addItem(prefix + _t('hist_entry').format(
                 rec.get('ts', ''), display_input(rec), rec.get('ok', 0), rec.get('n', 0)))
 
     def _preset_double_clicked(self, item):

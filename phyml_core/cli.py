@@ -84,6 +84,9 @@ def _load_params(paths, config_arg):
             raise _Usage(f'{config_arg}: {e}') from e
         if not isinstance(overlay, dict):
             raise _Usage(f'{config_arg}: not a JSON object')
+        if overlay.get('engine') == 'raxml' and params.get('engine') != 'raxml':
+            params.update(model='LG+G' if overlay.get('datatype', params.get('datatype')) == 'aa' else 'GTR+G',
+                          support_method='bootstrap', use_mpi=False)
         params.update(overlay)
     return params
 

@@ -2,14 +2,14 @@
 
 English | [Русский](README.ru.md)
 
-Open-source desktop tool for building maximum-likelihood phylogenetic trees from FASTA files. It aligns unaligned sequences with MUSCLE, runs **PhyML** (serial or MPI) or **IQ-TREE** (ModelFinder, ultrafast bootstrap) and shows the tree in an interactive viewer. Single files or whole folders, with a run history and parameter presets. Ready-to-run packages for Windows and Linux with all analysis programs included. English/Russian interface, dark and light themes.
+Open-source desktop tool for building maximum-likelihood phylogenetic trees from FASTA files. It aligns unaligned sequences with MUSCLE, runs **PhyML** (serial or MPI), **RAxML-NG** or **IQ-TREE** (ModelFinder, ultrafast bootstrap) and shows the tree in an interactive viewer. Single files or whole folders, with a run history and parameter presets. Ready-to-run packages for Windows and Linux with all analysis programs included. English/Russian interface, dark and light themes.
 
 ![phymlGUI: PhyML with MPI bootstrap on mammalian cytochrome b](docs/screenshots/main.png)
 
 ## Features
 
 ### 1. Analysis pipeline
-- **Two engines:** PhyML 3.3 (serial or parallel through MPI) and IQ-TREE 2 (automatic model selection with ModelFinder, ultrafast bootstrap), switchable in Settings.
+- **Three engines.** Choose PhyML, IQ-TREE or RAxML-NG in Settings.
 - **Alignment on the fly:** unaligned FASTA is detected and aligned with MUSCLE before the analysis; aligned files go straight to the engine.
 - **Input checks before the run:** IDs are cleaned and checked for collisions, FASTA is converted to relaxed PHYLIP, and invalid settings (a missing program, an MPI-only build without MPI, bad numbers) are listed together before anything starts.
 - **Parallel computing:** MPI through `mpiexec` (Microsoft MPI, Windows) or `mpirun` (OpenMPI, Linux); the core count is pre-filled from the physical cores.
@@ -34,6 +34,22 @@ Open-source desktop tool for building maximum-likelihood phylogenetic trees from
 ### 4. Batch mode, history and presets
 - **Batch mode:** a whole folder of FASTA files in one run, with a live per-file queue, statuses, retry of the failed files and an N/M summary.
 - **Reports:** `phymlgui_summary.csv` and `phymlgui_summary.xlsx` with the model, taxa, log-likelihood, gamma, Ts/Tv and run time of every file.
+
+### Working with results in 2.1.0
+
+- RAxML-NG offers 12 nucleotide and 11 protein models, parsimony or random starts, a random seed, classic or adaptive search, FBP and TBE.
+- The alignment grid uses separate palettes for DNA and proteins. The tree style editor controls line widths, colours, labels, print background and PNG resolution. Zoom and pan are linked between compared trees.
+- Use Projects to annotate runs, filter the history and export selected records to JSON. ModelFinder lists weights and differences from each criterion's minimum. Excel highlights minima and plots ΔBIC for up to ten leading candidates per input.
+- When update checks are enabled, a button downloads the new package beside the application and verifies its SHA-256 digest. The current version stays in place.
+
+For a reproducible RAxML-NG run, add e.g. `"raxml_seed":"42"`, `"raxml_start":"pars"`, `"raxml_count":"2"`, `"raxml_search":"classic"` and `"raxml_metric":"tbe"`. The viewer converts the fractions in `.raxml.supportTBE` to percentages. Weights come from IQ-TREE and deltas use its rounded scores. Exported JSON includes parameters and local paths. Review it before sharing.
+
+For RAxML-NG use `{"engine":"raxml","model":"GTR+G","support_method":"bootstrap","bootstrap_replicates":"100"}` in the CLI configuration. Set the method to `"0"` for a search without support. For IQ-TREE use `{"engine":"iqtree","model":"MFP","support_method":"both","bootstrap_replicates":"1000"}`. Dual labels show SH-aLRT first and UFBoot second. Select which value to highlight. The 0–1 scale converts fractions to percentages.
+
+When filenames collide, new results go in a separate `phymlgui-*` directory beside the input. Retry reports include just the retried files. Double-click a history entry to see its results or right-click to restore parameters. Double-click a summary row to inspect one file. Compare information criteria only for comparable models on the same alignment.
+
+Right-click a clade to zoom and double-click to collapse. Consensus uses unrooted splits without estimating branch lengths. A 50% threshold requires a strict majority. Normalized RF divides the size of the symmetric difference by the sum of split counts, with zero for two empty sets.
+
 - **Run history:** every run is recorded with its parameters; a double click reopens its tree.
 - **Presets:** built-in and user parameter presets, stored together with the engine.
 
@@ -42,7 +58,7 @@ The same pipeline without the window, for scripts and servers:
 
 ```bash
 phymlgui-cli.exe --file data.fasta                  # Windows package
-./phymlGUI-2.0.0-x86_64.AppImage --batch folder/    # Linux package
+./phymlGUI-2.1.0-x86_64.AppImage --batch folder/    # Linux package
 python phymlgui.py --file data.fasta --config preset.json
 ```
 
@@ -67,7 +83,7 @@ Bundled programs (in `bin/`, licences in `licenses/`):
 | [MUSCLE](https://github.com/rcedgar/muscle) | 5.3 | 5.3 |
 | [RAxML-NG](https://github.com/amkozlov/raxml-ng) | 2.0.3, native build | 2.0.3 |
 
-RAxML-NG is included for use from the command line; an engine for it in the window is planned. The Windows build is made from the official sources with a small patch; the sources and the patch are attached to every release (AGPL-3.0).
+RAxML-NG is available in both the GUI and CLI. The Windows build is made from the official sources with a small patch; the sources and the patch are attached to every release (AGPL-3.0).
 
 Settings and history are kept next to the program when that folder is writable, otherwise in `%APPDATA%\phymlGUI` (Windows) or `~/.config/phymlGUI` (Linux, `$XDG_CONFIG_HOME`). `PHYMLGUI_DATA_DIR` selects another folder.
 
@@ -102,6 +118,7 @@ Next to each input file:
 - `*.phy`: the relaxed PHYLIP passed to the engine
 - `*_phyml_tree.txt`, `*_phyml_stats.txt`, `*_phyml_boot_trees.txt`: PhyML results
 - `*.treefile`, `*.iqtree`, `*.log`: IQ-TREE results
+- `*.raxml.bestTree`, `*.raxml.support`, `*.raxml.log` — RAxML-NG
 - `phymlgui_summary.csv`, `phymlgui_summary.xlsx`: one row per file
 
 ## Citation

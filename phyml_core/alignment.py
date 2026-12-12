@@ -99,13 +99,39 @@ def write_phylip(records, out_path):
         handle.write(text)
 
 
-def summarize(path):
+def preview(path):
+    from collections import Counter
+    records = read_fasta(path)
+    ids = [r.id for r in records]
+    lines = []
+    collisions = find_collisions(ids)
+    if collisions:
+        lines.append(_t('duplicate_ids') + '  ' + ', '.join(collisions))
+    lines.extend(f'{name} → {clean_id(name)}' for name in ids if name != clean_id(name))
+    if is_aligned(records):
+        sequence = []
+        for column in zip(*(str(r.seq).upper().replace('.', '-') for r in records)):
+            base, count = Counter(column).most_common(1)[0]
+            sequence.append(base if count * 2 > len(records) else '?')
+        lines.extend([_t('consensus_line'), ''.join(sequence)])
+    else:
+        lines.append(_t('unaligned'))
+    lines.extend(f'{r.id}  {r.seq}' for r in records)
+    return '\n'.join(lines)
+
+
+def summarize(path, check_ids=False):
     """Taxa count, shortest and longest sequence and the share of '-' as a percentage."""
     records = read_fasta(path)
     lengths = [len(rec.seq) for rec in records]
     total = sum(lengths)
     gaps = sum(rec.seq.count('-') for rec in records)
-    return {'n': len(records), 'min_len': min(lengths), 'max_len': max(lengths),
+    info = {}
+    if check_ids:
+        ids = [r.id for r in records]
+        info['warning'] = (_t('duplicate_ids') if find_collisions(ids) else
+                           _t('changed_ids') if any(clean_id(n) != n for n in ids) else '')
+    return {**info, 'n': len(records), 'min_len': min(lengths), 'max_len': max(lengths),
             'gap_pct': round(gaps / total * 100, 1) if total else 0}
 
 

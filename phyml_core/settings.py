@@ -16,6 +16,9 @@ SCHEMA_VERSION = 2
 DEFAULTS = {
     'engine': 'phyml',
     'iqtree_path': '',
+    'raxml_path': '',
+    'check_updates': False,
+    'tree_layout': 'rect',
     'phyml_path': '',
     'mpirun_path': 'mpiexec',
     'muscle_path': '',
@@ -43,7 +46,7 @@ DEFAULTS = {
 }
 
 # settings holding a path to a tool; stored relative to app_dir when they lie inside it
-PATH_KEYS = ('phyml_path', 'iqtree_path', 'muscle_path', 'mpirun_path')
+PATH_KEYS = ('phyml_path', 'iqtree_path', 'raxml_path', 'muscle_path', 'mpirun_path')
 
 
 def _coerce(value, default):

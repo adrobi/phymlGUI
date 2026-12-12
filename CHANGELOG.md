@@ -4,6 +4,19 @@ All notable changes to phymlGUI are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [SemVer](https://semver.org/).
 
+## [2.1.0] — 2026-12-13
+
+- Select PhyML, IQ-TREE or RAxML-NG in Settings. IQ-TREE can report SH-aLRT and UFBoot together. The history records the effective bootstrap count.
+- Preview FASTA sequences, the majority consensus and identifier conflicts before a run. Repeated analyses preserve earlier results. The queue shows overall progress.
+- Compare runs by model, likelihood and available information criteria. Inspect ModelFinder candidates and export the run summary, statistics, model scores and related history to Excel.
+- Compare trees side by side, filter shared splits, set a consensus threshold and export rerooted trees as Newick. RF uses the symmetric difference of unrooted split sets and rejects unmatched or duplicate taxa.
+- Optionally check for a new GitHub release at startup. This setting defaults to off.
+
+- RAxML-NG offers 12 nucleotide and 11 protein models, parsimony or random starts, a random seed, classic or adaptive search, FBP and TBE.
+- The alignment grid uses separate palettes for DNA and proteins. The tree style editor controls line widths, colours, labels, print background and PNG resolution. Zoom and pan are linked between compared trees.
+- Use Projects to annotate runs, filter the history and export selected records to JSON. ModelFinder lists weights and differences from each criterion's minimum. Excel highlights minima and plots ΔBIC for up to ten leading candidates per input.
+- When update checks are enabled, a button downloads the new package beside the application and verifies its SHA-256 digest. The current version stays in place.
+
 ## [2.0.0] — 2026-10-31
 
 A new window, a second engine, an interactive tree viewer and ready-to-run

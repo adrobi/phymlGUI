@@ -1,5 +1,7 @@
 import os
 import shutil
+import json
+import re
 from dataclasses import asdict
 from datetime import datetime
 
@@ -25,6 +27,10 @@ from phyml_ui.status_bar import AppStatusBar
 from phyml_ui.themes import resolve, build_qss, role_colors, PALETTES
 from phyml_ui.tree_viewer import TreeViewerWidget
 from phyml_ui.worker import RunWorker
+from phyml_ui import updates
+from phyml_ui.analysis_tables import history_rows
+from phyml_core.runner import FileResult, RunResult
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 
 # settings that say nothing about how a run was made: left out of a history record
 _NOT_RUN_PARAMS = ('presets', 'recent', 'window')
@@ -57,11 +63,38 @@ class PhyMLApp(QWidget):
         self._last_out_dir = None
         self.last_result = None         # RunResult of the last finished run
         self.phys_cores, self.logi_cores = detect_cores()
+        self.check_updates = False
         self.initUI()
         self.load_config()
+        if self.check_updates:
+            self._check_release()
         self._is_loading = False
 
     # ---------- UI construction ----------
+
+    def _check_release(self):
+        self.network = QNetworkAccessManager(self)
+        url = QUrl('https://api.github.com/repos/adrobi/phymlGUI/releases/latest')
+        request = QNetworkRequest(url)
+        request.setTransferTimeout(8000)
+        reply = self.network.get(request)
+
+        def finished():
+            try:
+                payload = json.loads(bytes(reply.readAll()))
+                tag = payload.get('tag_name', '') if isinstance(payload, dict) else ''
+                if isinstance(tag, str) and re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+', tag):
+                    if tuple(map(int, tag[1:].split('.'))) > tuple(map(int, __version__.split('.'))):
+                        self.status.showMessage(_t('update_available').format(tag), 30000)
+                        self.update_package = updates.package(payload)
+                        if self.update_package:
+                            self.download_btn.setText(_t('download_update') + ' ' + tag)
+                            self.download_btn.show()
+            except ValueError:
+                pass
+            finally:
+                reply.deleteLater()
+        reply.finished.connect(finished)
 
     def initUI(self):
         self.setWindowTitle(f'phymlGUI {__version__}')
@@ -75,13 +108,17 @@ class PhyMLApp(QWidget):
         self.splitter = QSplitter(Qt.Horizontal)
         root_layout.addWidget(self.splitter, 1)
         self.status = AppStatusBar(self.phys_cores, self.logi_cores)
+        self.download_btn = QPushButton(_t('download_update'))
+        self.download_btn.clicked.connect(lambda: updates.download(self))
+        self.status.addPermanentWidget(self.download_btn)
+        self.download_btn.hide()
         self.status.open_dir_clicked.connect(self._open_output_dir)
         self.status.settings_clicked.connect(self.open_settings)
         root_layout.addWidget(self.status)
 
         self.splitter.addWidget(self._build_middle_pane())
         self.splitter.addWidget(self._build_right_pane())
-        self.splitter.setSizes([340, 1040])
+        self.splitter.setSizes([455, 925])
         self.splitter.setChildrenCollapsible(True)
 
         self.bind_autosave(self)  # after the whole tree is parented
@@ -94,6 +131,7 @@ class PhyMLApp(QWidget):
         self.mpirun_path_input = QLineEdit()
         self.muscle_path_input = QLineEdit()
         self.iqtree_path_input = QLineEdit()
+        self.raxml_path_input = QLineEdit()
 
         middle = QWidget()
         v = QVBoxLayout(middle)
@@ -113,12 +151,23 @@ class PhyMLApp(QWidget):
 
         # navigation (recent/presets/history) lives at the bottom of the column
         self.nav = NavPanel()
-        self.nav.setMaximumHeight(230)
+        self.nav.setMaximumHeight(180)
         self.nav.recent_activated.connect(self._open_recent)
         self.nav.preset_activated.connect(self._preset_activated)
         self.nav.preset_save_requested.connect(self._save_preset)
         self.nav.preset_delete_requested.connect(self._delete_preset)
         self.nav.history_activated.connect(self._open_history_entry)
+        self.nav.history_list.setContextMenuPolicy(Qt.ActionsContextMenu)
+        restore = self.nav.history_list.addAction(_t('restore_run'))
+        restore.triggered.connect(self._restore_run)
+        projects = QHBoxLayout()
+        self.project_name = QLineEdit()
+        self.project_name.setPlaceholderText(_t('project'))
+        self.project_button = QPushButton(_t('projects'))
+        self.project_button.clicked.connect(self._studies)
+        projects.addWidget(self.project_name, 1)
+        projects.addWidget(self.project_button)
+        v.addLayout(projects)
         v.addWidget(self.nav)
 
         control_row = QHBoxLayout()
@@ -134,7 +183,7 @@ class PhyMLApp(QWidget):
         control_row.addWidget(self.btn_run)
         control_row.addWidget(self.btn_cancel)
         control_row.addStretch(1)
-        control_row.addWidget(self.chk_show_tree)
+        v.addWidget(self.chk_show_tree)
         v.addLayout(control_row)
         return middle
 
@@ -146,6 +195,9 @@ class PhyMLApp(QWidget):
         self.tree_view = TreeViewerWidget()
         self.result_tabs = ResultsPanel()
         self.result_tabs.retry_clicked.connect(self._retry_failed)
+        self.result_tabs.summary_table.cellDoubleClicked.connect(self._open_summary_file)
+        self._summary_files = []
+        self._summary_params = {}
         self.log_console = self.result_tabs.log_console
         self.right_split = QSplitter(Qt.Vertical)
         self.right_split.addWidget(self.tree_view)
@@ -216,7 +268,7 @@ class PhyMLApp(QWidget):
 
     def bind_autosave(self, parent_widget):
         for child in parent_widget.children():
-            if child is self.params: continue   # it saves through params.changed
+            if child is self.params or child is self.project_name: continue   # it saves through params.changed
             elif isinstance(child, QLineEdit): child.textChanged.connect(self.trigger_autosave)
             elif isinstance(child, QComboBox): child.currentIndexChanged.connect(self.trigger_autosave)
             elif isinstance(child, QCheckBox): child.toggled.connect(self.trigger_autosave)
@@ -231,6 +283,9 @@ class PhyMLApp(QWidget):
     def get_current_config(self):
         return {
             "engine": self.engine_setting,
+            "raxml_path": self.raxml_path_input.text(),
+            "check_updates": self.check_updates,
+            "tree_layout": self.tree_view.layout,
             "iqtree_path": self.iqtree_path_input.text(),
             "phyml_path": self.phyml_path_input.text(),
             "mpirun_path": self.mpirun_path_input.text(),
@@ -261,6 +316,9 @@ class PhyMLApp(QWidget):
     def _apply_config(self, config):
         """Show a settings dict (as returned by settings.from_disk) in the window."""
         self.engine_setting = config["engine"]
+        self.check_updates = config.get('check_updates', False)
+        self.raxml_path_input.setText(config.get('raxml_path', ''))
+        set_combo_by_data(self.tree_view.layout_combo, config.get('tree_layout', 'rect'))
         self.iqtree_path_input.setText(config["iqtree_path"])
         self.phyml_path_input.setText(config["phyml_path"])
         mpirun = config["mpirun_path"]
@@ -322,6 +380,11 @@ class PhyMLApp(QWidget):
         self._remember_recent(target)
         if not self._is_loading: self.auto_save()
         self.btn_run.setEnabled(False); self.btn_cancel.setEnabled(True)
+        self._summary_files = []
+        self.nav.history_list.setEnabled(False)
+        self.project_button.setEnabled(False)
+        self._run_project = self.project_name.text().strip()
+        self.tree_view.clear_tree()
         self.result_tabs.begin_run(files)
         self.status.track(self._active_pid)
         self._run_started = datetime.now()
@@ -358,26 +421,35 @@ class PhyMLApp(QWidget):
         if self.worker is not None:
             self.worker.wait()   # done is emitted at the end of run(): this returns at once
         self.last_result = result
+        self.nav.history_list.setEnabled(True)
+        self.project_button.setEnabled(True)
+        self._summary_files = result.files
+        self._summary_params = self._run_config or {}
         self.btn_run.setEnabled(True); self.btn_cancel.setEnabled(False)
         self.status.stop_tracking()
+        self._append_history(result)
         if result.files:
             rows = report.summary_rows(result.files)
             self.result_tabs.show_result(result, rows)
             self._write_summary(rows)
-        self._append_history(result)
         self._failed_files = [f.file for f in result.files if f.status == 'fail']
         self.result_tabs.retry_btn.setVisible(bool(self._failed_files))
         self._last_out_dir = self._run_out_dir
+        if len(result.files) == 1 and result.files[0].tree and os.path.isfile(result.files[0].tree):
+            self._last_out_dir = os.path.dirname(os.path.abspath(result.files[0].tree))
         self.status.set_open_dir_enabled(self._last_out_dir is not None)
         if result.success and self.chk_show_tree.isChecked():
             tree = result.files[-1].tree
             if tree and os.path.exists(tree):
-                self.tree_view.load_tree(tree)
+                self._display_tree(tree, self._run_config or {})
 
     def _write_summary(self, rows):
         """phymlgui_summary.csv (and .xlsx) next to the inputs; a failure is only logged."""
         try:
-            written = report.write_summary(rows, self._run_out_dir)
+            inputs = {f.file for f in self.last_result.files}
+            related = (r for r in history_rows(self._history_records) if r['file'] in inputs)
+            written = report.write_summary(rows, self._run_out_dir, files=self.last_result.files,
+                                            history=related)
         except Exception as e:   # OSError, and whatever openpyxl raises after the CSV
             self._log('error', _t("err_summary_save").format(e))
             return
@@ -410,6 +482,11 @@ class PhyMLApp(QWidget):
         """Add a finished run (a RunResult) to the history: one entry per file, with the
         config the run was started with, not what the form shows now."""
         config = self._run_config if isinstance(self._run_config, dict) else self.get_current_config()
+        engine = self.engines.get(config.get('engine'))
+        if engine and engine.key in ('iqtree', 'raxml'):
+            config, _ = engine.normalize(config)
+        if config.get('engine') == 'iqtree':
+            config['use_mpi'] = False
         params = {k: v for k, v in config.items() if k not in _NOT_RUN_PARAMS}
         duration = (datetime.now() - self._run_started).total_seconds() if self._run_started else 0.0
         rec = new_record(inputs=self._run_inputs,
@@ -417,26 +494,86 @@ class PhyMLApp(QWidget):
                          params=params, files=[asdict(f) for f in result.files],
                          duration_s=duration)
         try:
+            if getattr(self, '_run_project', ''):
+                rec['project'] = self._run_project
             self.history_store.append(rec)
         except OSError as e:
             self._log('error', _t('err_history_save').format(e))
         self._refresh_history()
 
+    def _studies(self):
+        from .studies import Studies
+        Studies(self).exec()
+
     def _refresh_history(self):
         try:
             self._history_records = self.history_store.load(
-                on_error=lambda message: self._log('error', message))[:50]
+                on_error=lambda message: self._log('error', message))
         except OSError as e:
             self._history_records = []
             self._log('error', _t('err_load').format(e))
         self.nav.set_history(self._history_records)
+        self.result_tabs.comparison.fill(history_rows(self._history_records))
+
+    def _open_summary_file(self, row, column):
+        if not 0 <= row < len(self._summary_files):
+            return
+        entry = self._summary_files[row]
+        self.tree_view.clear_tree()
+        self.result_tabs.show_stats(entry if entry.status == 'ok' else None)
+        if entry.tree and os.path.isfile(entry.tree):
+            self._display_tree(entry.tree, self._summary_params)
+        self.result_tabs.setCurrentIndex(1)
+
+    def _display_tree(self, tree, params):
+        self.tree_view.load_tree(tree)
+        support = params.get('support_method')
+        if params.get('engine') == 'raxml' and params.get('raxml_metric') == 'tbe':
+            scale = 'fraction'
+        elif params.get('engine') == 'phyml' and support in ('-2', '-4'):
+            scale = 'fraction'
+        elif support == '-1' and params.get('engine') == 'phyml':
+            scale = 'statistic'
+        else:
+            scale = 'percent'
+        set_combo_by_data(self.tree_view.scale_combo, scale)
+
+    def _restore_run(self):
+        row = self.nav.history_list.currentRow()
+        if not 0 <= row < len(self._history_records):
+            return
+        record = self._history_records[row]
+        params = record.get('params')
+        if isinstance(params, dict) and isinstance(params.get('engine'), str) and params['engine'] in self.engines:
+            self.project_name.setText(str(record.get('project', '')))
+            self.engine_setting = params['engine']
+            self.update_models()
+            self.params.set_params(params)
+            inputs = record.get('inputs')
+            if isinstance(inputs, list) and len(inputs) == 1 and isinstance(inputs[0], str):
+                self._set_input(inputs[0])
 
     def _open_history_entry(self, row):
         if row >= len(self._history_records):
             return
-        tree = best_tree(self._history_records[row])
+        record = self._history_records[row]
+        self.tree_view.clear_tree()
+        entries = record.get('files')
+        files = [FileResult(f.get('file', ''), f.get('status', 'fail'), f.get('tree', ''), f.get('stats') or {})
+                 for f in (entries if isinstance(entries, list) else [])
+                 if isinstance(f, dict) and isinstance(f.get('stats'), dict)
+                 and all(isinstance(f.get(k, ''), str) for k in ('file', 'tree', 'status'))]
+        self._summary_files = files
+        self._summary_params = record['params'] if isinstance(record.get('params'), dict) else {}
+        self.result_tabs.show_result(RunResult(files, False), report.summary_rows(files))
+        self.result_tabs.setCurrentIndex(1)
+        tree = best_tree(record)
+        if tree:
+            entry = next((f for f in files if f.tree == tree), None)
+            if entry:
+                self.result_tabs.show_stats(entry)
         if tree and os.path.exists(tree):
-            self.tree_view.load_tree(tree)
+            self._display_tree(tree, self._summary_params)
         else:
             self._log('error', _t('hist_no_tree'))
 

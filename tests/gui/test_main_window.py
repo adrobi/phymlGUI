@@ -72,7 +72,7 @@ def test_theme_tabs_presets_log_filter_recent(window, qapp, tmp_path, restore_st
     assert window.log_console._role_colors['system'] == '#2D7DD2', 'system lines use accent'
     assert window.status.cpu_timer.isActive(), 'CPU monitor timer must be running'
     window.apply_theme('system', 'system')
-    assert window.result_tabs.count() == 4, 'expected 4 result tabs (log/stats/summary/queue)'
+    assert window.result_tabs.count() == 6, 'log/stats/summary/queue/history/models'
 
     # presets: built-ins listed, apply changes support method, user preset saves
     assert window.nav.presets_list.count() >= 3
@@ -308,7 +308,7 @@ def test_summary_write_error_is_logged(window, qtbot, tmp_path, monkeypatch):
     window.fasta_path_input.setText(write_fasta(tmp_path / 'a.fasta'))
     window.chk_show_tree.setChecked(False)
 
-    def broken(rows, out_dir):
+    def broken(rows, out_dir, **kwargs):
         raise ValueError('xlsx exploded')
     monkeypatch.setattr(main_window.report, 'write_summary', broken)
     run_to_end(window, qtbot)

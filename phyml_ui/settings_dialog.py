@@ -1,6 +1,6 @@
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
                              QComboBox, QLineEdit, QPushButton, QFileDialog,
-                             QGroupBox, QDialog, QDialogButtonBox)
+                             QGroupBox, QCheckBox, QDialog, QDialogButtonBox)
 from PySide6.QtGui import QIcon
 
 from phyml_core.i18n import _t
@@ -25,6 +25,7 @@ class SettingsDialog(QDialog):
         self.engine_combo = QComboBox()
         self.engine_combo.addItem(_t("engine_phyml"), "phyml")
         self.engine_combo.addItem(_t("engine_iqtree"), "iqtree")
+        self.engine_combo.addItem('RAxML-NG', 'raxml')
         idx = self.engine_combo.findData(app_window.engine_setting)
         self.engine_combo.setCurrentIndex(max(idx, 0))
         eform.addRow(_t("settings_engine"), self.engine_combo)
@@ -34,7 +35,17 @@ class SettingsDialog(QDialog):
         irow = QHBoxLayout(); irow.addWidget(self.iqtree_edit); irow.addWidget(iq_btn)
         iwrap = QWidget(); iwrap.setLayout(irow)
         eform.addRow(_t("path_iqtree"), iwrap)
+        self.raxml_edit = QLineEdit(app_window.raxml_path_input.text())
+        browse = QPushButton('…')
+        browse.clicked.connect(lambda: self._browse(self.raxml_edit))
+        row = QHBoxLayout()
+        row.addWidget(self.raxml_edit)
+        row.addWidget(browse)
+        eform.addRow('RAxML-NG', row)
         root.addWidget(engine_box)
+        self.updates = QCheckBox(_t('update_check'))
+        self.updates.setChecked(app_window.check_updates)
+        root.addWidget(self.updates)
 
         paths_box = QGroupBox(_t("settings_paths"))
         form = QFormLayout(paths_box)
@@ -86,6 +97,8 @@ class SettingsDialog(QDialog):
         for edit, source in zip(self.edits, inputs):
             source.setText(edit.text())  # programmatic: triggers autosave & MPI detect
         self.app_window.iqtree_path_input.setText(self.iqtree_edit.text())
+        self.app_window.raxml_path_input.setText(self.raxml_edit.text())
+        self.app_window.check_updates = self.updates.isChecked()
         engine = self.engine_combo.currentData()
         if engine != self.app_window.engine_setting:
             self.app_window.engine_setting = engine

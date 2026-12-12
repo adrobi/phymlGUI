@@ -70,6 +70,13 @@ class HistoryStore:
         records.insert(0, record)
         write_json_atomic(self.path, records[:self.limit], indent=2)
 
+    def annotate(self, index, expected, project, notes):
+        records = self.load()
+        if not 0 <= index < len(records) or records[index] != expected:
+            raise OSError(_t('history_changed'))
+        records[index].update(project=project, notes=notes)
+        write_json_atomic(self.path, records, indent=2)
+
     def get(self, index: int) -> Optional[dict]:
         """The record at index (0 is the newest), or None when there is none."""
         records = self.load()
