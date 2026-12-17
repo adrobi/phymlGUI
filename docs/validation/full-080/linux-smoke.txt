@@ -1,0 +1,9 @@
+OK   --version: 'phymlGUI 2.2.0-dev'
+OK   phyml run
+OK   iqtree run
+OK   phyrust-aa run
+OK   phyrust run
+OK   raxml run
+OK   phyml-mpi run
+OK   window opens and closes
+SMOKE TEST PASSED

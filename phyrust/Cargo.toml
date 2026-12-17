@@ -1,0 +1,15 @@
+[package]
+name = "phyrust"
+version = "0.18.0"
+edition = "2021"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }
+rand = "0.8"
+rayon = "1"
+statrs = { version = "0.18", default-features = false }
+wide = "0.7"
+
+[features]
+reference = []

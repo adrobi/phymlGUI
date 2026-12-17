@@ -1,0 +1,264 @@
+import subprocess
+from pathlib import Path
+
+import pytest
+from Bio import Phylo
+
+from phyml_core.engines import ENGINES
+from phyml_core.paths import AppPaths
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_phyrust_contract(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    params = dict(datatype='nt', model='K80', support_method='bootstrap',
+                  bootstrap_replicates='4', mpi_np='2', phyrust_path=__file__)
+    assert not engine.validate(params, paths)
+    for invalid in [dict(datatype='aa'), dict(model='GTR+G'), dict(mpi_np='0'),
+                    dict(support_method='both'), dict(bootstrap_replicates='0')]:
+        assert engine.validate(dict(params, **invalid), paths)
+    assert not engine.normalize(dict(params, use_mpi=True))[0]['use_mpi']
+
+
+@pytest.mark.parametrize('model', ['JC69', 'K80', 'HKY85', 'GTR', 'F81', 'TN93', 'HKY85+I+G4'])
+def test_phyrust_execution(tmp_path, model):
+    engine = ENGINES['phyrust']
+    exe = engine.executable({}, AppPaths(str(ROOT), str(tmp_path)))
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+    source = tmp_path / 'test.phy'
+    source.write_text('4 12\nA ACGTACGTAC\nB ACGTACGTAC\nC TGAATCGTAC\nD TGAATCGTAC\n\nGT\nGA\nGT\nGC\n')
+    outputs = engine.outputs(str(source))
+    results = []
+    for threads in ('1', '2'):
+        params = dict(model=model, support_method='bootstrap', bootstrap_replicates='4', mpi_np=threads)
+        subprocess.run(engine.command(exe, str(source), params), check=True)
+        assert len(list(Phylo.parse(outputs.boot_trees, 'newick'))) == 4
+        tree = Phylo.read(outputs.tree, 'newick')
+        assert any({t.name for t in n.get_terminals()} in ({'A','B'}, {'C','D'})
+                   and n.confidence is not None for n in tree.get_nonterminals())
+        stats = engine.parse_stats(outputs)
+        assert stats['model'] == model and float(stats['lnL']) < 0
+        results.append((Path(outputs.tree).read_text(), Path(outputs.boot_trees).read_text()))
+    assert results[0] == results[1]
+
+
+def test_jc69_likelihood_from_exported_tree(tmp_path):
+    """Enumerate all 16 internal state pairs independently of Rust pruning."""
+    import math
+    engine = ENGINES['phyrust']
+    exe = engine.executable({}, AppPaths(str(ROOT), str(tmp_path)))
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+    seqs = dict(A='AACCGGTTACGTATCATGTAAAAT', B='AACCGGTGACGTATCATGTCAAAT',
+                C='AACCGGTTACGTATCATGGATAAT', D='ACTCGGTTACGTATCATGTAAACT')
+    source = tmp_path / 'quartet.fa'
+    source.write_text(''.join(f'>{k}\n{v}\n' for k, v in seqs.items()))
+    subprocess.run([exe, str(source)], check=True)
+    files = engine.outputs(str(source))
+    tree = Phylo.read(files.tree, 'newick')
+    inner, = [c for c in tree.root.clades if not c.is_terminal()]
+    tips = [c for c in tree.root.clades if c.is_terminal()]
+
+    def p(i, j, length):
+        return .25 + ((i == j) - .25) * math.exp(-4 * length / 3)
+
+    def pair(state, children, site):
+        return math.prod(p(state, seqs[c.name][site], c.branch_length) for c in children)
+
+    expected = sum(math.log(sum(
+        .25 * pair(i, tips, k) * p(i, j, inner.branch_length) * pair(j, inner.clades, k)
+        for i in 'ACGT' for j in 'ACGT')) for k in range(24))
+    assert float(engine.parse_stats(files)['lnL']) == pytest.approx(expected, abs=1e-7)
+
+
+def test_rate_models_and_quartet_signal(tmp_path):
+    engine = ENGINES['phyrust']
+    for base in ('JC69', 'K80', 'HKY85', 'GTR', 'F81', 'TN93'):
+        for suffix in ('+G4', '+I', '+I+G4'):
+            assert base + suffix in engine.models('nt')
+    exe = engine.executable({}, AppPaths(str(ROOT), str(tmp_path)))
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+    source = tmp_path / 'signal.fa'
+    source.write_text('>A\nAAAAAAAAN\n>B\nAAAAAACCA\n>C\nCCCCCCACA\n>D\nCCCCCCCAA\n')
+    subprocess.run([exe, str(source), '--model', 'JC69+I+G4'], check=True)
+    stats = engine.parse_stats(engine.outputs(str(source)))
+    assert float(stats['gamma']) > 0 and 0 <= float(stats['pinv']) < 1
+    row, = stats['signals']
+    assert float(row['sCF']) == 75
+    assert float(row['sDF1']) == float(row['sDF2']) == 12.5
+    assert int(row['decisive']) == 8
+
+
+def test_uninformative_quartets_and_safe_pipeline_rerun(tmp_path):
+    from phyml_core.runner import PipelineRunner
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    if not engine.executable({}, paths):
+        pytest.skip('build PhyRust into bin/ first')
+    source = tmp_path / 'weak.fa'
+    source.write_text('>A\nACGT\n>B\nACGT\n>C\nACGT\n>D\nACGA\n')
+    sentinel = tmp_path / 'weak.phy.phyrust.signals.tsv'
+    sentinel.write_text('keep')
+    params = dict(engine='phyrust', model='HKY85+I', support_method='0', mpi_np='1')
+    result = PipelineRunner(params, str(source), paths).run()
+    assert result.success, result.files
+    stats = result.files[0].stats
+    assert 0 <= float(stats['pinv']) < 1
+    row, = stats['signals']
+    assert row['used'] == row['decisive'] == 0
+    assert row['sCF'] == row['sDF1'] == row['sDF2'] == '—'
+    assert sentinel.read_text() == 'keep'
+
+
+def test_auto_selection_and_spr(tmp_path):
+    import math
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+    source = tmp_path / 'select.fa'
+    source.write_text('>A\nACGTACGTACGTACGT\n>B\nACGTACGAACGTACGT\n>C\nTCGAGCTAAGGTACGT\n>D\nTCGAGCTAAGGAACGT\n')
+    for criterion in ['BIC', 'AIC', 'AICc']:
+        params = dict(model='AUTO-'+criterion, phyrust_search='SPR', phyrust_starts='2')
+        assert not engine.validate(params, paths)
+        subprocess.run(engine.command(exe, str(source), params), check=True)
+        stats = engine.parse_stats(engine.outputs(str(source)))
+        rows = stats['models']
+        assert len(rows) == 24
+        assert stats['model'] == min((r for r in rows if criterion in r), key=lambda r:r[criterion])['model']
+        assert sum(r.get('w'+criterion,0) for r in rows) == pytest.approx(1)
+        assert math.isclose(float(stats['lnL']), next(r['lnL'] for r in rows if r['model']==stats['model']))
+        assert int(stats['starts']) == 2 and stats['search'] == 'SPR'
+        assert 'AICc' not in next(r for r in rows if r['model']=='GTR+I+G4')
+
+
+@pytest.mark.parametrize('datatype,model', [('aa','LG'), ('aa','PARTITIONED'), ('nt','PARTITIONED')])
+def test_partition_pipeline(tmp_path, datatype, model):
+    from phyml_core.runner import PipelineRunner
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    if not ENGINES['phyrust'].executable({},paths):
+        pytest.skip('build PhyRust first')
+    source = tmp_path/'sample.fa'
+    seq = 'ARNDCQEGHILK' if datatype == 'aa' else 'ACGTACGTACGT'
+    source.write_text(''.join(f'>{label}\n{seq[i:]+seq[:i]}\n' for i,label in enumerate('abcd')))
+    spec = tmp_path/'test partitions.txt'
+    spec.write_text('LG, one = 1-6\nWAG, two = 7-12' if datatype == 'aa' else
+                    'HKY85, one = 1-6\nTN93, two = 7-12')
+    params = dict(engine='phyrust', datatype=datatype, model=model, phyrust_partitions=str(spec),
+                  support_method='bootstrap', bootstrap_replicates='2', mpi_np='2')
+    result = PipelineRunner(params, str(source), paths).run()
+    assert result.success, result.files
+    stats = result.files[0].stats
+    assert stats['model'] == model
+    if model == 'PARTITIONED':
+        scores = [float(stats['partition.'+k].split('\t')[2]) for k in ('one','two')]
+        assert sum(scores) == pytest.approx(float(stats['lnL']),abs=1e-7)
+        spec.write_text('LG, one = 1-8\nWAG, two = 7-12')
+        assert not PipelineRunner(params,str(source),paths).run().success
+
+
+def test_protein_auto_and_stratified_selection(tmp_path):
+    import math
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust first')
+    source = tmp_path / 'proteins.fa'
+    aa = 'ARNDCQEGHILKMFPSTWYV'
+    source.write_text(''.join(f'>{label}\n{aa}{aa[:17]}{c*3}\n' for label,c in zip('abcd','ARNV')))
+    parts = tmp_path/'parts.txt'
+    parts.write_text('AUTO-AICc, left = 1-20\nAUTO-BIC, right = 21-40')
+    for model in ('AUTO-AIC','PARTITIONED','LG+F+I+G4'):
+        params = dict(model=model, datatype='aa', mpi_np='2', phyrust_partitions=str(parts),
+                      support_method='bootstrap', bootstrap_replicates='2')
+        assert not engine.validate(params, paths)
+        subprocess.run(engine.command(exe,str(source),params),check=True)
+        outputs = engine.outputs(str(source))
+        stats = engine.parse_stats(outputs)
+        assert len(list(Phylo.parse(outputs.boot_trees, 'newick'))) == 2
+        if model == 'LG+F+I+G4':
+            assert int(stats['k']) == 26 and float(stats['gamma']) > 0
+            assert 0 <= float(stats['pinv']) < 1
+            continue
+        assert stats['selection_basis'] == 'full-search'
+        for part,key in ([('left','AICc'),('right','BIC')] if model=='PARTITIONED' else [('', 'AIC')]):
+            rows = [r for r in stats['models'] if r['model'].rpartition(':')[0] == part]
+            assert len(rows)==24
+            assert int(stats['selection_fits']) >= 24
+            for row in rows:
+                assert row['BIC'] == pytest.approx(math.log(40)*row['k']-2*row['lnL'])
+            assert next(r['k'] for r in rows if r['model'].endswith('LG+F+I+G4')) == min(r['k'] for r in rows)+21
+            assert min(r['k'] for r in rows) >= 5
+            best = min((r for r in rows if key in r), key=lambda r:r[key])
+            assert best['lnL'] == pytest.approx(float(stats['lnL']),abs=1e-8)
+            assert best['k'] == int(stats['k'])
+            valid = [r for r in rows if key in r]
+            winner = min(valid,key=lambda r:r[key])['model'].split(':')[-1]
+            assert winner == (stats['partition.'+part].split('\t')[0] if part else stats['model'])
+            assert math.isclose(sum(r['w'+key] for r in valid),1)
+        if model == 'PARTITIONED':
+            assert sum(float(stats['partition.'+p].split('\t')[2]) for p in ['left','right']) == pytest.approx(float(stats['lnL']),abs=1e-7)
+
+
+def test_guided_mixture_and_ensemble(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+    params = dict(datatype='aa', model='LGWAG+G4', phyrust_search='GUIDED', phyrust_starts='4')
+    assert not engine.validate(params, paths)
+    for model in ('PARTITIONED', 'AUTO-BIC'):
+        issues = engine.validate(dict(params, model=model), paths)
+        assert any('phyrust_search' in str(issue) for issue in issues)
+    src = tmp_path / 'aa.fa'
+    src.write_text('>a\nARNDTW\n>b\nVRNDCW\n>c\nGYNDGA\n>d\nYYNDCQ\n>e\nCYNDGE\n>f\nARNDFL\n')
+    subprocess.run(engine.command(exe, str(src), params), check=True)
+    stats = engine.parse_stats(engine.outputs(str(src)))
+    assert stats['guided'] == 'true' and stats['mixture'] == 'LG:0.5,WAG:0.5'
+    prefix = str(src)+'.phyrust.'
+    trees = list(Phylo.parse(prefix+'ensemble.nwk', 'newick'))
+    assert len(trees) == int(stats['unique_topologies'])
+    assert 1 <= int(stats['medoid_rank']) <= len(trees) <= int(stats['starts']) <= 4
+    assert len(Phylo.read(prefix+'medoid.nwk', 'newick').get_terminals()) == 6
+    assert Path(prefix+'ensemble.nwk').read_text().splitlines()[0] == Path(prefix+'treefile').read_text().strip()
+
+
+def test_no_signals_flag_skips_concordance_report(tmp_path):
+    engine = ENGINES['phyrust']
+    exe = engine.executable({}, AppPaths(str(ROOT), str(tmp_path)))
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+    for name, seqs, extra in [
+        ('dna.fa', '>A\nACGTACGT\n>B\nACGTACGT\n>C\nTGCATGCA\n>D\nTGCATGCA\n', ['--model', 'JC69']),
+        ('aa.fa', '>A\nARNDCQEG\n>B\nARNDCQEG\n>C\nHILKMFPS\n>D\nHILKMFPS\n', ['--datatype', 'aa', '--model', 'LG']),
+    ]:
+        src = tmp_path / name
+        src.write_text(seqs)
+        subprocess.run([exe, str(src), *extra, '--no-signals'], check=True)
+        outputs = engine.outputs(str(src))
+        assert Path(outputs.tree).is_file()
+        assert not Path(outputs.log).exists()
+        stats = engine.parse_stats(outputs)
+        assert 'signals' not in stats and float(stats['lnL']) < 0
+
+
+def test_phyrust_pipeline_writes_utf8_phylip_under_non_utf8_locale(tmp_path, monkeypatch):
+    import locale
+    from phyml_core.runner import PipelineRunner
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    if not ENGINES['phyrust'].executable({}, paths):
+        pytest.skip('build PhyRust into bin/ first')
+    monkeypatch.setattr(locale, 'getpreferredencoding', lambda *a, **kw: 'cp1251')
+    source = tmp_path / 'cyrillic.fa'
+    source.write_text('>Волк\nACGTACGT\n>Лиса\nACGTACGA\n>Кот\nTGCATGCA\n>Пёс\nTGCATGCG\n', encoding='utf-8')
+    params = dict(engine='phyrust', model='JC69', support_method='0', mpi_np='1')
+    result = PipelineRunner(params, str(source), paths).run()
+    assert result.success, result.files
+    assert Path(result.files[0].tree).read_text(encoding='utf-8').count('Волк') == 1

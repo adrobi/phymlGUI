@@ -68,14 +68,14 @@ def find_collisions(ids):
     return {clean: originals for clean, originals in groups.items() if len(originals) > 1}
 
 
-def write_phylip(records, out_path):
+def write_phylip(records, out_path, encoding=None):
     """Write the records as relaxed PHYLIP: cleaned IDs, '.' gaps turned into '-'.
 
     The sequences must have the same length (check with is_aligned first). The records
     are not changed. Nothing is written when IDs collide after cleaning, as PhyML and
-    IQ-TREE would then merge or reject the taxa. The file is written in the locale
-    encoding, as the old conversion did, so the tree files that come back are read the
-    same way by the tree viewer; an ID the locale encoding cannot hold is an AlignmentError.
+    IQ-TREE would then merge or reject the taxa. By default the file is written in the
+    locale encoding so legacy C tools and the viewer agree; engines that require UTF-8
+    (such as PhyRust) pass encoding='utf-8'. An unencodable ID raises AlignmentError.
     """
     collisions = find_collisions([rec.id for rec in records])
     if collisions:
@@ -90,7 +90,7 @@ def write_phylip(records, out_path):
     buffer = io.StringIO()
     AlignIO.write(MultipleSeqAlignment(cleaned), buffer, 'phylip-relaxed')
     text = buffer.getvalue()
-    encoding = locale.getpreferredencoding(False)
+    encoding = encoding or locale.getpreferredencoding(False)
     try:
         text.encode(encoding)  # fail before the file is created, not halfway through it
     except UnicodeEncodeError as e:

@@ -1,0 +1,2 @@
+LG, alpha = 1-141
+WAG, beta = 142-285

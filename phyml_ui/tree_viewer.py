@@ -1,4 +1,6 @@
 import copy
+import io
+import locale
 import math
 import os
 
@@ -24,6 +26,16 @@ from phyml_core.utils import resource_path
 
 
 # ---------- pure helpers (unit-testable) ----------
+
+def _read_newick_text(path):
+    """Read a Newick file as UTF-8 first, falling back to the OS locale encoding."""
+    try:
+        with open(path, encoding='utf-8-sig') as handle:
+            return handle.read()
+    except UnicodeDecodeError:
+        with open(path, encoding=locale.getpreferredencoding(False)) as handle:
+            return handle.read()
+
 
 def canonical_split(clade, all_names, anchor):
     """One-sided split representation: the side NOT containing the anchor."""
@@ -159,6 +171,13 @@ class TreeViewerWidget(QWidget):
         self.btn_save.clicked.connect(self._export)
         for w in (self.btn_home, self.btn_zoom, self.btn_pan, self.btn_save):
             tools.addWidget(w)
+        self.conflicts = {}
+        self.signal_toggle = QCheckBox(_t('signal_tab'))
+        self.signal_toggle.setChecked(True)
+        self.signal_toggle.setToolTip(_t('conflict_legend'))
+        self.signal_toggle.hide()
+        self.signal_toggle.toggled.connect(lambda _: self._rerender())
+        tools.addWidget(self.signal_toggle)
         tools.addStretch(1)
         self.edit_style = QToolButton()
         self.edit_style.setText(_t('style'))
@@ -339,7 +358,33 @@ class TreeViewerWidget(QWidget):
             self.threshold_slider.setValue(0)
         self._rerender()
 
+    def set_conflicts(self, rows):
+        from urllib.parse import unquote
+        self.conflicts.clear()
+        if self.tree is None:
+            return
+        names = taxa(self.tree)
+        anchor = min(names)
+        for row in rows:
+            try:
+                groups = [{unquote(x) for x in row[key].split(',')} for key in 'ABCD']
+                cf, d1, d2 = (float(row[k]) for k in ('sCF', 'sDF1', 'sDF2'))
+            except (TypeError, ValueError, KeyError, AttributeError):
+                continue
+            if set.union(*groups) != names or sum(map(len, groups)) != len(names):
+                continue
+            side = groups[0] | groups[1]
+            split = frozenset(names - side if anchor in side else side)
+            if max(d1, d2) > cf:
+                self.conflicts[split] = '#d44840'
+            elif cf < 50.:
+                self.conflicts[split] = '#d89518'
+        self.signal_toggle.setVisible(bool(self.conflicts))
+        self._rerender()
+
     def clear_tree(self):
+        self.conflicts.clear()
+        self.signal_toggle.hide()
         self.tree = self._coords = None
         self.tree_title = self.tree_path = ''
         self.plot_style['title'] = ''
@@ -365,7 +410,7 @@ class TreeViewerWidget(QWidget):
     def load_tree(self, tree_path):
         try:
             self.clear_tree()
-            self.tree = Phylo.read(tree_path, "newick")
+            self.tree = Phylo.read(io.StringIO(_read_newick_text(tree_path)), "newick")
             self.tree_path = tree_path
             self.tree_title = os.path.basename(tree_path)
             self._collapsed.clear()
@@ -404,7 +449,7 @@ class TreeViewerWidget(QWidget):
         if not path:
             return
         try:
-            trees = list(Phylo.parse(path, 'newick'))
+            trees = list(Phylo.parse(io.StringIO(_read_newick_text(path)), 'newick'))
             if not trees:
                 raise ValueError("no trees in file")
             cutoff, ok = QInputDialog.getInt(self, _t('btn_consensus'), _t('consensus_cutoff'), 50, 50, 100)
@@ -424,7 +469,7 @@ class TreeViewerWidget(QWidget):
         if not b_path:
             return
         try:
-            trees = [Phylo.read(p, 'newick') for p in (a_path, b_path)]
+            trees = [Phylo.read(io.StringIO(_read_newick_text(p)), 'newick') for p in (a_path, b_path)]
             raw, norm = rf_distance(*trees)
             dialog = QDialog(self)
             dialog.resize(1000, 670)
@@ -634,7 +679,15 @@ class TreeViewerWidget(QWidget):
         def fmt_support(s):
             return f"{s:.5g}"
 
+        overlay = self.conflicts if self.signal_toggle.isChecked() else {}
+        names = taxa(tree) if overlay else set()
+        anchor = min(names) if names else None
+
         def edge_color(cl):
+            if overlay and not cl.is_terminal():
+                color = overlay.get(canonical_split(cl, names, anchor))
+                if color:
+                    return color
             s = support_of(cl)
             if self.threshold > 0 and s is not None:
                 return accent if s >= self.threshold else faint
@@ -761,7 +814,10 @@ class TreeViewerWidget(QWidget):
             pad_x = max_x * 0.45 if display_leaves else max_x * 0.05
             self.ax.set_xlim(-max_x * 0.02, max_x + pad_x)
             self.ax.set_ylim(y_min - 1.2, y_max + 0.9)
-        self.ax.set_title(self.plot_style['title'] or self.tree_title, fontsize=10, pad=10, color=text)
+        title = self.plot_style['title'] or self.tree_title
+        if overlay:
+            title += '\n' + _t('conflict_legend')
+        self.ax.set_title(title, fontsize=10, pad=10, color=text)
         self.figure.tight_layout()
         self.canvas.draw_idle()
 

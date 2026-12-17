@@ -46,7 +46,7 @@ def test_identity():
 
 
 def test_registry_keys():
-    assert list(ENGINES) == ['phyml', 'iqtree', 'raxml']
+    assert list(ENGINES) == ['phyml', 'iqtree', 'raxml', 'phyrust']
     assert isinstance(ENGINES['phyml'], PhyML) and isinstance(ENGINES['iqtree'], IqTree)
     assert all(engine.key == key for key, engine in ENGINES.items())
 
@@ -319,6 +319,6 @@ def test_models_returns_a_fresh_list():
     assert IqTree().models('nt') == NT_MODELS
 
 
-def test_both_engines_offer_a_model_list_per_datatype():
+def test_engines_offer_models_for_supported_datatypes():
     for engine in ENGINES.values():
         assert engine.models('nt') and engine.models('aa') and engine.models('nt') != engine.models('aa')

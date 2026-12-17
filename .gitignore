@@ -16,3 +16,4 @@ asset_resp.json
 /bin/
 /build-bin/
 /build-parity-*/
+/phyrust/target/

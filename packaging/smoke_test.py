@@ -43,6 +43,9 @@ def _run(argv, env, timeout=600):
 def _analysis(cli, env, work, name, overlay):
     from dataset_gen import make_dataset, write_fasta
     names, _, unaligned = make_dataset()
+    if name == 'phyrust-aa':
+        names = ['taxon'+str(i) for i in range(5)]
+        unaligned = ['ARNDCQEGHILKMFPSTWYV'*2 + c*3 for c in 'ARNVL']
     folder = os.path.join(work, name)
     os.makedirs(folder)
     fasta = os.path.join(folder, 'unaligned.fasta')
@@ -52,6 +55,14 @@ def _analysis(cli, env, work, name, overlay):
         json.dump(overlay, f)
     code, out = _run([*cli, '--file', fasta, '--config', config], env)
     trees = [f for f in os.listdir(folder) if f.endswith(('_phyml_tree.txt', '.treefile', '.raxml.support'))]
+    if name == 'phyrust-aa':
+        reports = [f for f in os.listdir(folder) if f.endswith('.phyrust.stats')]
+        if len(reports) != 1:
+            return False, out + str(os.listdir(folder))
+        with open(os.path.join(folder, reports[0]), encoding='utf8') as stream:
+            report = stream.read()
+        if 'selection_basis=full-search' not in report or report.count('candidate=') != 24:
+            return False, out + report
     return code == 0 and bool(trees), out
 
 
@@ -78,6 +89,9 @@ def main(argv=None):
             ('phyml', dict(base, engine='phyml', support_method='-4') if args.package.endswith('.zip')
              else dict(base, engine='phyml', support_method='bootstrap', bootstrap_replicates='4')),
             ('iqtree', dict(base, engine='iqtree', model='MFP', support_method='both', bootstrap_replicates='1000')),
+            ('phyrust-aa', dict(base, engine='phyrust', datatype='aa', model='AUTO-BIC', support_method='0')),
+            ('phyrust', dict(base, engine='phyrust', model='AUTO-BIC', phyrust_search='SPR', phyrust_starts='2',
+                             support_method='bootstrap', bootstrap_replicates='4')),
             ('raxml', dict(base, engine='raxml', model='GTR+G', support_method='bootstrap',
                            bootstrap_replicates='10')),
         ]
