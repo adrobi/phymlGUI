@@ -159,6 +159,8 @@ struct Kernel {
     root: VecD,
     basis: Mat<f64>,
     lambda: VecD,
+    left_ev_20: Option<[f64; 400]>,
+    right_ev_20: Option<[f64; 400]>,
 }
 impl Kernel {
     fn new(pi: &[f64], rates: &[f64]) -> Self {
@@ -179,13 +181,56 @@ impl Kernel {
         }
         let scale = -root.dot(&sym.diagonal());
         let eig = SymmetricEigen::new(sym / scale);
+        let root = root.map(f64::sqrt);
+        let (left_ev_20, right_ev_20) = if n == 20 {
+            let mut left = [0.0; 400];
+            let mut right = [0.0; 400];
+            for k in 0..20 {
+                for i in 0..20 {
+                    left[k * 20 + i] = eig.eigenvectors[(i, k)] / root[i];
+                }
+            }
+            for j in 0..20 {
+                let rj = root[j];
+                for k in 0..20 {
+                    right[j * 20 + k] = eig.eigenvectors[(j, k)] * rj;
+                }
+            }
+            (Some(left), Some(right))
+        } else {
+            (None, None)
+        };
         Self {
-            root: root.map(f64::sqrt),
+            root,
             basis: eig.eigenvectors,
             lambda: eig.eigenvalues,
+            left_ev_20,
+            right_ev_20,
         }
     }
+    fn projection_20(&self, t: f64) -> [f64; 400] {
+        let left = self.left_ev_20.as_ref().unwrap();
+        let right = self.right_ev_20.as_ref().unwrap();
+        let exp_l: [f64; 20] = std::array::from_fn(|k| (self.lambda[k] * t).exp());
+        let mut scaled = [0.0; 400];
+        for j in 0..20 {
+            let src = &right[j * 20..j * 20 + 20];
+            let dst = &mut scaled[j * 20..j * 20 + 20];
+            for k in 0..20 {
+                dst[k] = src[k] * exp_l[k];
+            }
+        }
+        let mut out = [0.0; 400];
+        crate::simd::mat_mul_20(left, &scaled, &mut out);
+        for v in &mut out {
+            *v = v.max(0.);
+        }
+        out
+    }
     fn projection(&self, t: f64) -> Mat<f64> {
+        if !cfg!(feature = "reference") && self.left_ev_20.is_some() {
+            return Mat::from_column_slice(20, 20, &self.projection_20(t));
+        }
         let mut left = self.basis.clone();
         for j in 0..left.ncols() {
             left.column_mut(j).scale_mut((self.lambda[j] * t).exp());
@@ -202,6 +247,7 @@ impl Kernel {
 struct Block {
     concurrent_starts: usize,
     data: Patterns,
+    tips: Vec<u32>,
     kernel: Kernel,
     second: Option<Kernel>,
     pi: Vec<f64>,
@@ -288,11 +334,19 @@ impl Block {
                     .sum()
             })
             .collect();
+        let m = data.columns.len();
+        let mut tips = vec![0u32; data.n * m];
+        for (j, (col, _)) in data.columns.iter().enumerate() {
+            for (v, &mask) in col.iter().enumerate() {
+                tips[v * m + j] = mask;
+            }
+        }
         Self {
             concurrent_starts: 1,
             second: None,
             kernel: Kernel::new(&pi, &rates),
             data,
+            tips,
             pi,
             rates,
             groups,
@@ -318,6 +372,13 @@ fn pack_protein(coeff: &mut Mat<f64>) {
 }
 
 fn add_class(coeff: &Mat<f64>, exp: &VecD, weights: &[f64], probs: &mut [f64]) {
+    if coeff.nrows() == 20 && crate::simd::enabled() {
+        let start = crate::simd::add_class_tiles(coeff.as_slice(), exp.as_slice(), weights, probs);
+        for j in start..coeff.ncols() {
+            probs[j] += weights[j] * coeff.column(j).dot(exp).max(0.);
+        }
+        return;
+    }
     class_dots(coeff, exp, |j, v| probs[j] += weights[j] * v.max(0.));
 }
 
@@ -466,24 +527,25 @@ impl Pruning<'_> {
         [children.next().unwrap(), children.next().unwrap()]
     }
     fn project(&self, v: usize, length: f64, child: Option<&Mat<f64>>) -> Mat<f64> {
-        let p = self.kernel.projection(length * self.rate);
-        if let Some(x) = child {
-            return p * x;
-        }
-        // A tip is a mask. Multiplying by its indicator vector just sums
-        // the corresponding columns, including all states for missing data.
-        let mut out = Mat::zeros(p.nrows(), self.block.data.columns.len());
-        if p.nrows() == 20 && !cfg!(feature = "reference") {
-            let columns = p.as_slice().as_chunks::<20>().0;
+        let m = self.block.data.columns.len();
+        if self.kernel.left_ev_20.is_some() && !cfg!(feature = "reference") {
+            let p = self.kernel.projection_20(length * self.rate);
+            let mut out = Mat::zeros(20, m);
+            if let Some(x) = child {
+                crate::simd::mat_mul_20(&p, x.as_slice(), out.as_mut_slice());
+                return out;
+            }
+            let columns = p.as_chunks::<20>().0;
+            let tip_row = &self.block.tips[v * m..(v + 1) * m];
             let mut missing = None;
-            for (dst, (states, _)) in out
+            for (dst, &raw_mask) in out
                 .as_mut_slice()
                 .as_chunks_mut::<20>()
                 .0
                 .iter_mut()
-                .zip(&self.block.data.columns)
+                .zip(tip_row)
             {
-                let mut mask = states[v];
+                let mut mask = raw_mask;
                 if mask.is_power_of_two() {
                     *dst = columns[mask.trailing_zeros() as usize];
                 } else if mask == (1 << 20) - 1 {
@@ -509,6 +571,13 @@ impl Pruning<'_> {
             }
             return out;
         }
+        let p = self.kernel.projection(length * self.rate);
+        if let Some(x) = child {
+            return p * x;
+        }
+        // A tip is a mask. Multiplying by its indicator vector just sums
+        // the corresponding columns, including all states for missing data.
+        let mut out = Mat::zeros(p.nrows(), m);
         for (mut dst, (states, _)) in out.column_iter_mut().zip(&self.block.data.columns) {
             let mut mask = states[v];
             while mask != 0 {
@@ -696,8 +765,17 @@ impl Block {
         }
     }
     fn terms(&self, t: &Tree, e: usize, cache: &mut [ClassCache]) -> Terms {
-        let [a, b] = t.edges[e].ends;
         let links = adjacency(t);
+        self.terms_with_links(t, &links, e, cache)
+    }
+    fn terms_with_links(
+        &self,
+        t: &Tree,
+        links: &[[(usize, usize); 3]],
+        e: usize,
+        cache: &mut [ClassCache],
+    ) -> Terms {
+        let [a, b] = t.edges[e].ends;
         let mut rates = self
             .alpha
             .map(|a| crate::ml::gamma_means(a).to_vec())
@@ -724,7 +802,7 @@ impl Block {
                 block: self,
                 kernel: &self.kernel,
                 tree: t,
-                links: &links,
+                links,
                 rate: 1.,
                 scale: &mut [],
             };
@@ -741,7 +819,7 @@ impl Block {
                     block: self,
                     kernel,
                     tree: t,
-                    links: &links,
+                    links,
                     rate,
                     scale: &mut scale,
                 };
@@ -754,10 +832,42 @@ impl Block {
                     block: self,
                     kernel,
                     tree: t,
-                    links: &links,
+                    links,
                     rate,
                     scale: &mut scale,
                 };
+                if let (Some(right_ev), false) = (&kernel.right_ev_20, cfg!(feature = "reference"))
+                {
+                    let mut out = Mat::zeros(20, constant.len());
+                    if u >= t.n && !entries.is_empty() {
+                        if !shared {
+                            pruning.refresh(u, v, entries);
+                        }
+                        let entry = entries[u - t.n].as_ref().unwrap();
+                        let temporary;
+                        let value = match &entry.value {
+                            Some(x) => x,
+                            None => {
+                                temporary = pruning.combine(entry.children, entries);
+                                &temporary
+                            }
+                        };
+                        if t.n >= 256 {
+                            for (s, l) in scale.iter_mut().zip(&value.logs) {
+                                *s += l;
+                            }
+                        }
+                        crate::simd::mat_mul_20(
+                            right_ev,
+                            value.profile.as_slice(),
+                            out.as_mut_slice(),
+                        );
+                    } else {
+                        let plain = pruning.plain(u, v);
+                        crate::simd::mat_mul_20(right_ev, plain.as_slice(), out.as_mut_slice());
+                    }
+                    return out;
+                }
                 let mut x = if u >= t.n && !entries.is_empty() {
                     if !shared {
                         pruning.refresh(u, v, entries);
@@ -853,7 +963,43 @@ impl Block {
         let mut d = vec![0.; p.len()];
         let mut h = vec![0.; p.len()];
         for c in &terms.classes {
-            let mut factor = self.matrix(c.second).lambda.map(|v| (v * x * c.rate).exp());
+            let lambda = &self.matrix(c.second).lambda;
+            if c.coeff.nrows() == 20 && crate::simd::enabled() {
+                let f0: [f64; 20] = std::array::from_fn(|i| (lambda[i] * x * c.rate).exp());
+                let f1: [f64; 20] = std::array::from_fn(|i| f0[i] * lambda[i] * c.rate);
+                let f2: [f64; 20] = std::array::from_fn(|i| f1[i] * lambda[i] * c.rate);
+                let start = crate::simd::derivatives_fused_tiles(
+                    c.coeff.as_slice(),
+                    &f0,
+                    &f1,
+                    &f2,
+                    &c.scale,
+                    &mut p,
+                    &mut d,
+                    &mut h,
+                )?;
+                for j in start..p.len() {
+                    let col = c.coeff.column(j);
+                    let mut vp = 0.;
+                    let mut vd = 0.;
+                    let mut vh = 0.;
+                    for i in 0..20 {
+                        let cv = col[i];
+                        vp += cv * f0[i];
+                        vd += cv * f1[i];
+                        vh += cv * f2[i];
+                    }
+                    if !(vp > 0. && vp.is_finite()) {
+                        return None;
+                    }
+                    let w = c.scale[j];
+                    p[j] += w * vp;
+                    d[j] += w * vd;
+                    h[j] += w * vh;
+                }
+                continue;
+            }
+            let mut factor = lambda.map(|v| (v * x * c.rate).exp());
             let mut valid = true;
             class_dots(&c.coeff, &factor, |j, v| {
                 valid &= v > 0. && v.is_finite();
@@ -863,22 +1009,10 @@ impl Block {
                 return None;
             }
             for dest in [&mut d, &mut h] {
-                for (v, l) in factor.iter_mut().zip(self.matrix(c.second).lambda.iter()) {
+                for (v, l) in factor.iter_mut().zip(lambda.iter()) {
                     *v *= l * c.rate;
                 }
-                if c.coeff.nrows() == 20 && crate::simd::enabled() {
-                    let start = crate::simd::derivative_tiles(
-                        c.coeff.as_slice(),
-                        factor.as_slice(),
-                        &c.scale,
-                        dest,
-                    );
-                    for j in start..dest.len() {
-                        dest[j] += c.scale[j] * c.coeff.column(j).dot(&factor);
-                    }
-                } else {
-                    class_dots(&c.coeff, &factor, |j, v| dest[j] += c.scale[j] * v);
-                }
+                class_dots(&c.coeff, &factor, |j, v| dest[j] += c.scale[j] * v);
             }
         }
         let mut out = [0.; 3];
@@ -894,7 +1028,75 @@ impl Block {
     }
 
     fn score(&self, t: &Tree) -> f64 {
-        self.eval(&self.terms(t, 0, &mut []), t.edges[0].length)
+        if cfg!(feature = "reference") || self.kernel.left_ev_20.is_none() {
+            return self.eval(&self.terms(t, 0, &mut []), t.edges[0].length);
+        }
+        let [a, b] = t.edges[0].ends;
+        let length = t.edges[0].length;
+        let links = adjacency(t);
+        let mut rates = self
+            .alpha
+            .map(|a| crate::ml::gamma_means(a).to_vec())
+            .unwrap_or_else(|| vec![1.]);
+        let per_kernel = rates.len();
+        if self.second.is_some() {
+            rates.extend_from_within(..);
+        }
+        let pinv = self.pinv.unwrap_or(0.);
+        let weight = ((1. - pinv) / rates.len() as f64).ln();
+        let m = self.data.columns.len();
+        let compute = |(index, r): (usize, f64)| {
+            let kernel = self.matrix(index >= per_kernel);
+            let rate = r / (1. - pinv);
+            let mut scale = vec![weight; m];
+            let mut pruning = Pruning {
+                block: self,
+                kernel,
+                tree: t,
+                links: &links,
+                rate,
+                scale: &mut scale,
+            };
+            let xa = pruning.plain(a, b);
+            let xb_raw = (b >= t.n).then(|| pruning.plain(b, a));
+            let xb = pruning.project(b, length, xb_raw.as_ref());
+            let pi_k: [f64; 20] = std::array::from_fn(|i| kernel.root[i] * kernel.root[i]);
+            let mut logs = Vec::with_capacity(m);
+            let xa_cols = xa.as_slice().as_chunks::<20>().0;
+            let xb_cols = xb.as_slice().as_chunks::<20>().0;
+            for ((ca, cb), &s) in xa_cols.iter().zip(xb_cols).zip(&scale) {
+                let mut sum = 0.;
+                for i in 0..20 {
+                    sum += pi_k[i] * ca[i] * cb[i];
+                }
+                logs.push(s + sum.max(0.).ln());
+            }
+            logs
+        };
+        let class_logs: Vec<Vec<f64>> =
+            if rates.len() > 1 && (m >= 64 || t.n >= 64) && rayon::current_num_threads() > 1 {
+                rates.into_par_iter().enumerate().map(compute).collect()
+            } else {
+                rates.into_iter().enumerate().map(compute).collect()
+            };
+        let mut total = 0.;
+        for (j, (_, w)) in self.data.columns.iter().enumerate() {
+            let inv_log = if pinv > 0. && self.invariant[j] > 0. {
+                (pinv * self.invariant[j]).ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+            let mx = class_logs.iter().fold(inv_log, |acc, v| acc.max(v[j]));
+            if !mx.is_finite() {
+                return mx;
+            }
+            let mut sum = (inv_log - mx).exp();
+            for v in &class_logs {
+                sum += (v[j] - mx).exp();
+            }
+            total += (*w as f64) * (mx + sum.ln());
+        }
+        total
     }
     fn update(&mut self, t: &Tree) {
         for group in self.groups.clone() {
@@ -972,10 +1174,21 @@ fn newton_edge(
 }
 
 fn optimize(t: &mut Tree, blocks: &[Block], e: usize, caches: &mut [BlockCache]) -> f64 {
+    let links = adjacency(t);
+    optimize_with_links(t, &links, blocks, e, caches)
+}
+
+fn optimize_with_links(
+    t: &mut Tree,
+    links: &[[(usize, usize); 3]],
+    blocks: &[Block],
+    e: usize,
+    caches: &mut [BlockCache],
+) -> f64 {
     let terms: Vec<_> = blocks
         .iter()
         .zip(caches)
-        .map(|(b, c)| b.terms(t, e, c))
+        .map(|(b, c)| b.terms_with_links(t, links, e, c))
         .collect();
     let f = |x| blocks.iter().zip(&terms).map(|(b, c)| b.eval(c, x)).sum();
     let initial = t.edges[e].length;
@@ -1035,12 +1248,106 @@ fn optimize(t: &mut Tree, blocks: &[Block], e: usize, caches: &mut [BlockCache])
     score
 }
 
+// Refresh a single internal node away from `parent` once its two children
+// are already up-to-date in `caches`. Keeps Euler-tour sweeps O(n) total.
+fn refresh_node(
+    t: &Tree,
+    blocks: &[Block],
+    links: &[[(usize, usize); 3]],
+    caches: &mut [BlockCache],
+    u: usize,
+    parent: usize,
+) {
+    if u < t.n {
+        return;
+    }
+    let mut children = links[u - t.n]
+        .into_iter()
+        .filter(|&(v, _)| v != parent)
+        .map(|(v, e)| (v, t.edges[e].length));
+    let kids = [children.next().unwrap(), children.next().unwrap()];
+    for (b, block_cache) in blocks.iter().zip(caches.iter_mut()) {
+        if block_cache.is_empty() {
+            continue;
+        }
+        let mut rates = b
+            .alpha
+            .map(|a| crate::ml::gamma_means(a).to_vec())
+            .unwrap_or_else(|| vec![1.]);
+        let per_kernel = rates.len();
+        if b.second.is_some() {
+            rates.extend_from_within(..);
+        }
+        let pinv = b.pinv.unwrap_or(0.);
+        let update = |(index, (r, entries)): (usize, (f64, &mut ClassCache))| {
+            let kernel = b.matrix(index >= per_kernel);
+            let pruning = Pruning {
+                block: b,
+                kernel,
+                tree: t,
+                links,
+                rate: r / (1. - pinv),
+                scale: &mut [],
+            };
+            pruning.rebuild(u, kids, entries);
+        };
+        if rates.len() > 1
+            && (b.data.columns.len() >= 256 || (t.n >= 256 && b.data.columns.len() >= 96))
+            && b.kernel.root.len() == 20
+            && rayon::current_num_threads() > 1
+        {
+            rates
+                .into_par_iter()
+                .zip(block_cache.par_iter_mut())
+                .enumerate()
+                .for_each(update);
+        } else {
+            rates
+                .into_iter()
+                .zip(block_cache.iter_mut())
+                .enumerate()
+                .for_each(update);
+        }
+    }
+}
+
+fn sweep_walk(
+    t: &mut Tree,
+    blocks: &[Block],
+    links: &[[(usize, usize); 3]],
+    caches: &mut [BlockCache],
+    u: usize,
+    parent: usize,
+    score: &mut f64,
+) {
+    let mut kids = [(0usize, 0usize); 3];
+    let mut count = 0;
+    for &(v, e) in &links[u - t.n] {
+        if v != parent {
+            kids[count] = (v, e);
+            count += 1;
+        }
+    }
+    for &(v, e) in &kids[..count] {
+        *score = optimize_with_links(t, links, blocks, e, caches);
+        if v >= t.n {
+            sweep_walk(t, blocks, links, caches, v, u, score);
+            refresh_node(t, blocks, links, caches, v, u);
+        }
+    }
+}
+
 fn sweep(t: &mut Tree, blocks: &[Block]) -> f64 {
     let mut caches = cache(blocks, 1);
     let mut score = f64::NEG_INFINITY;
-    for e in 0..t.edges.len() {
-        score = optimize(t, blocks, e, &mut caches);
+    if cfg!(feature = "reference") || caches.iter().all(Vec::is_empty) {
+        for e in 0..t.edges.len() {
+            score = optimize(t, blocks, e, &mut caches);
+        }
+        return score;
     }
+    let links = adjacency(t);
+    sweep_walk(t, blocks, &links, &mut caches, t.n, usize::MAX, &mut score);
     score
 }
 
@@ -1075,16 +1382,36 @@ fn refine_rates(tree: &mut Tree, blocks: &mut [Block]) {
     }
 }
 
-// Evaluate NNI in contiguous ranges. Only two neighbors at a time per
-// worker, with scalar results retained in the original comparison order.
+fn dfs_internal_edges(t: &Tree) -> Vec<usize> {
+    let links = adjacency(t);
+    let mut out = Vec::with_capacity(t.n.saturating_sub(3));
+    let mut stack = vec![(t.n, usize::MAX)];
+    while let Some((u, parent)) = stack.pop() {
+        for &(v, e) in &links[u - t.n] {
+            if v != parent && v >= t.n {
+                out.push(e);
+                stack.push((v, u));
+            }
+        }
+    }
+    out
+}
+
+// Evaluate NNI in DFS-ordered chunks for cache locality, then restore the
+// original edge comparison order so scheduling never affects tie breaking.
 fn rank_nni(t: &Tree, b: &[Block]) -> Vec<Nni> {
+    let edges = dfs_internal_edges(t);
+    if edges.is_empty() {
+        return Vec::new();
+    }
     let workers = ranking_workers(b, usize::MAX)
-        .min(((16 * 1024 * 1024) / cache_bytes(b).max(1)).max(1) as usize);
-    let span = t.edges.len().div_ceil(workers);
-    let run = |start: usize| {
+        .min(((16 * 1024 * 1024) / cache_bytes(b).max(1)).max(1) as usize)
+        .min(edges.len());
+    let span = edges.len().div_ceil(workers);
+    let run = |chunk: &[usize]| {
         let mut caches = cache(b, workers);
-        let mut values = Vec::new();
-        for e in start..(start + span).min(t.edges.len()) {
+        let mut values = Vec::with_capacity(chunk.len() * 2);
+        for &e in chunk {
             for (i, (mut trial, _)) in t.around(e).into_iter().enumerate() {
                 let value = optimize(&mut trial, b, e, &mut caches);
                 values.push(Nni::new(e, i, trial.edges[e].length, value));
@@ -1092,16 +1419,13 @@ fn rank_nni(t: &Tree, b: &[Block]) -> Vec<Nni> {
         }
         values
     };
-    let chunks: Vec<_> = if workers == 1 {
-        vec![run(0)]
+    let mut out: Vec<_> = if workers == 1 {
+        run(&edges)
     } else {
-        (0..t.edges.len())
-            .into_par_iter()
-            .step_by(span)
-            .map(run)
-            .collect()
+        edges.par_chunks(span).flat_map(run).collect()
     };
-    chunks.into_iter().flatten().collect()
+    out.sort_by_key(|r| (r.edge, r.index));
+    out
 }
 
 fn nni(t: &Tree, b: &[Block], score: &mut f64) -> Option<Tree> {
@@ -1719,6 +2043,13 @@ fn parameter_count(taxa: usize, parts: &[Part]) -> usize {
 
 type SearchFit = (Tree, Vec<Block>, Vec<f64>);
 
+fn outer_width(jobs: usize, bytes: u128) -> usize {
+    let threads = rayon::current_num_threads();
+    let per_job = bytes.max(1);
+    let budget = (256 * 1024 * 1024 / per_job).max(1) as usize;
+    jobs.min(threads).min(budget).max(1)
+}
+
 // Refit the entire linked tree for each distinct model vector. Retain only
 // scores across sweeps plus the single current winning fit, so memory does
 // not grow by a tree per candidate while avoiding a redundant final search.
@@ -1739,6 +2070,7 @@ fn select(
     if auto.is_empty() {
         return Ok((String::new(), None));
     }
+    let sample_bytes = cache_bytes(&blocks(a, parts, 0));
     let mut cache = BTreeMap::new();
     let mut best_fit: Option<(Vec<String>, SearchFit)> = None;
     let models = candidates(aa);
@@ -1746,21 +2078,47 @@ fn select(
         let mut report = format!("selection_basis=full-search\nselection_passes={pass}\n");
         let mut changed = false;
         for &(i, ref key) in &auto {
-            let mut winner = None;
-            let mut winner_fit = None;
-            let mut min = f64::INFINITY;
-            for model in &models {
+            let mut pending = Vec::new();
+            for (idx, model) in models.iter().enumerate() {
                 let mut trial = parts.to_vec();
                 trial[i].model.clone_from(model);
                 let names: Vec<_> = trial.iter().map(|p| p.model.clone()).collect();
-                let (value, fit) = if let Some(&v) = cache.get(&names) {
-                    (v, None)
+                if !cache.contains_key(&names) {
+                    pending.push((idx, trial, names));
+                }
+            }
+            let mut computed: Vec<Option<SearchFit>> = (0..models.len()).map(|_| None).collect();
+            let width = outer_width(pending.len(), sample_bytes.saturating_mul(4));
+            let mut jobs = pending.into_iter();
+            while jobs.len() > 0 {
+                let batch: Vec<_> = jobs.by_ref().take(width).collect();
+                let results: Vec<Result<_, String>> = if batch.len() == 1 {
+                    batch
+                        .into_iter()
+                        .map(|(idx, trial, names)| Ok((idx, names, search(a, &trial, args, 0)?)))
+                        .collect()
                 } else {
-                    let fit = search(a, &trial, args, 0)?;
-                    let v = fit.2.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    cache.insert(names.clone(), v);
-                    (v, Some(fit))
+                    batch
+                        .into_par_iter()
+                        .map(|(idx, trial, names)| Ok((idx, names, search(a, &trial, args, 0)?)))
+                        .collect()
                 };
+                for item in results {
+                    let (idx, names, fit) = item?;
+                    let v = fit.2.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    cache.insert(names, v);
+                    computed[idx] = Some(fit);
+                }
+            }
+            let mut winner = None;
+            let mut winner_fit = None;
+            let mut min = f64::INFINITY;
+            for (idx, model) in models.iter().enumerate() {
+                let mut trial = parts.to_vec();
+                trial[i].model.clone_from(model);
+                let names: Vec<_> = trial.iter().map(|p| p.model.clone()).collect();
+                let value = cache[&names];
+                let fit = computed[idx].take();
                 let c = Criteria::from_count(
                     parameter_count(a.names.len(), &trial),
                     a.rows[0].len(),
@@ -1870,11 +2228,35 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     };
     let mut support = Supports::new();
     let mut trees = String::new();
-    for r in 1..=args.bootstrap {
-        let (t, _, _) = search(&a, &parts, args, r as u64)?;
-        writeln!(trees, "{}", t.newick(&a.names, &Supports::new(), 0))?;
-        for s in t.splits() {
-            *support.entry(s).or_default() += 1;
+    if args.bootstrap > 0 {
+        let boot_width = outer_width(args.bootstrap, cache_bytes(&b));
+        let mut reps = 1..(args.bootstrap + 1);
+        while !reps.is_empty() {
+            let batch: Vec<_> = reps.by_ref().take(boot_width).collect();
+            let done: Vec<Result<_, String>> = if batch.len() == 1 {
+                batch
+                    .into_iter()
+                    .map(|r| {
+                        let (t, _, _) = search(&a, &parts, args, r as u64)?;
+                        Ok((t.newick(&a.names, &Supports::new(), 0), t.splits()))
+                    })
+                    .collect()
+            } else {
+                batch
+                    .into_par_iter()
+                    .map(|r| {
+                        let (t, _, _) = search(&a, &parts, args, r as u64)?;
+                        Ok((t.newick(&a.names, &Supports::new(), 0), t.splits()))
+                    })
+                    .collect()
+            };
+            for item in done {
+                let (nwk, splits) = item?;
+                writeln!(trees, "{nwk}")?;
+                for s in splits {
+                    *support.entry(s).or_default() += 1;
+                }
+            }
         }
     }
     let total: f64 = b.iter().map(|x| x.score(&tree)).sum();
@@ -2258,7 +2640,9 @@ fn packed_protein_matches_dot_with_tails() {
         let mut actual = vec![0.01; sites];
         pack_protein(&mut coeff);
         add_class(&coeff, &exp, &weights, &mut actual);
-        assert_eq!(expected, actual);
+        for (a, b) in expected.iter().zip(&actual) {
+            assert!((a - b).abs() < 1e-13, "{a} vs {b}");
+        }
     }
 }
 
@@ -2316,7 +2700,7 @@ fn mixture_derivatives_match_finite_differences() {
             let terms = b.terms(&tree, edge, &mut []);
             for x in [0.03, 0.25, 1.2] {
                 let [value, g, h] = b.derivatives(&terms, x).unwrap();
-                assert_eq!(value, b.eval(&terms, x));
+                assert!((value - b.eval(&terms, x)).abs() < 1e-11);
                 let eps = 1e-5;
                 let left = b.eval(&terms, x - eps);
                 let right = b.eval(&terms, x + eps);
