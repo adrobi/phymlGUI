@@ -7,6 +7,7 @@ mod simd;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod unrest;
 
 use clap::Parser;
 use data::Alignment;
@@ -67,10 +68,16 @@ fn parse_model(value: &str) -> Result<String, String> {
     }
     let canon = linked::canonical(value)?;
     let base = canon.split('+').next().unwrap();
+    if base == "UNREST" {
+        if canon.contains("+F") || canon.contains("+R") {
+            return Err("UNREST supports optional +I and +G4 modifiers only".into());
+        }
+        return Ok(canon);
+    }
     if matches!(base, "JC69" | "K80" | "HKY85" | "GTR" | "F81" | "TN93") {
         Ok(canon)
     } else {
-        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, PARTITIONED, DNA (JC69, K80, HKY85, F81, TN93, GTR), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam) with optional +F, +I, +G4 or +R2/+R3/+R4".into())
+        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, PARTITIONED, DNA (JC69, K80, HKY85, F81, TN93, GTR, UNREST), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam) with optional +C10/+C20, +F, +I, +G4 or +R2/+R3/+R4".into())
     }
 }
 
@@ -96,6 +103,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build_global()?;
+    if args.model.starts_with("UNREST") {
+        return unrest::run(&args, now);
+    }
     if args.model == "PARTITIONED"
         || linked::protein(&args.model)
         || args.model.contains("+R")

@@ -240,9 +240,9 @@ pub(super) fn scf_likelihood(tree: &Tree, block: &Block) -> BTreeMap<usize, [f64
         // Precompute P(t_mid * rate) for each class.
         let p_mids: Vec<Mat<f64>> = classes
             .iter()
-            .map(|&(second, rate, _)| {
+            .map(|&(kernel_idx, rate, _)| {
                 block
-                    .matrix(second)
+                    .matrix(kernel_idx)
                     .projection(t_mid * rate * block.part_rate)
             })
             .collect();
@@ -257,8 +257,9 @@ pub(super) fn scf_likelihood(tree: &Tree, block: &Block) -> BTreeMap<usize, [f64
                 dist_map[3][&q[3]],
             ];
             let mut site_l = vec![[0.0; 3]; m];
-            for (ci, &(second, rate, weight)) in classes.iter().enumerate() {
-                let kernel = block.matrix(second);
+            for (ci, &(kernel_idx, rate, weight)) in classes.iter().enumerate() {
+                let kernel = block.matrix(kernel_idx);
+                let pi_k: Vec<f64> = kernel.root.iter().map(|&r| r * r).collect();
                 let p_tips = d.map(|len| kernel.projection(len * rate * block.part_rate));
                 let pm = &p_mids[ci];
                 let mut tip_vec = vec![vec![0.0; states]; 4];
@@ -283,7 +284,7 @@ pub(super) fn scf_likelihood(tree: &Tree, block: &Block) -> BTreeMap<usize, [f64
                         let mut left = vec![0.0; states];
                         let mut right = vec![0.0; states];
                         for i in 0..states {
-                            left[i] = pi[i] * tip_vec[a1][i] * tip_vec[a2][i];
+                            left[i] = pi_k[i] * tip_vec[a1][i] * tip_vec[a2][i];
                             right[i] = tip_vec[b1][i] * tip_vec[b2][i];
                         }
                         let mut prob = 0.0;

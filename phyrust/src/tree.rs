@@ -381,7 +381,7 @@ impl Tree {
             self.leaves(v, u, ids)
         }
     }
-    fn split(&self, u: usize, parent: usize) -> Vec<usize> {
+    pub(crate) fn split(&self, u: usize, parent: usize) -> Vec<usize> {
         let mut ids = vec![];
         self.leaves(u, parent, &mut ids);
         ids.sort_unstable();

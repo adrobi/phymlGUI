@@ -9,6 +9,7 @@ from ..utils import exe_name
 from .base import Engine, EngineOutputs, Issue, param_text, positive_int
 
 _RATE_SUFFIXES = ('', '+G4', '+I', '+I+G4', '+R2', '+R3', '+R4')
+_UNREST_SUFFIXES = ('', '+G4', '+I', '+I+G4')
 _AA_BASES = ('LG', 'WAG', 'POISSON', 'LGWAG', 'JTT', 'VT', 'MTREV', 'CPREV', 'Q.PFAM')
 _NT_BASES = ('JC69', 'K80', 'HKY85', 'GTR', 'F81', 'TN93')
 
@@ -20,13 +21,16 @@ class PhyRust(Engine):
 
     def models(self, datatype):
         if datatype == 'aa':
-            return [base + freq + suffix for base in _AA_BASES
-                    for freq in ('', '+F') for suffix in _RATE_SUFFIXES
-                    ] + ['AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
+            standard = [base + freq + suffix for base in _AA_BASES
+                        for freq in ('', '+F') for suffix in _RATE_SUFFIXES]
+            mixtures = [base + mix + suffix for base in _AA_BASES if base != 'LGWAG'
+                        for mix in ('+C10', '+C20') for suffix in _RATE_SUFFIXES]
+            return standard + mixtures + ['AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
         if datatype != 'nt':
             return []
-        return [base + suffix for base in _NT_BASES
-                for suffix in _RATE_SUFFIXES] + ['AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
+        standard = [base + suffix for base in _NT_BASES for suffix in _RATE_SUFFIXES]
+        unrest = ['UNREST' + suffix for suffix in _UNREST_SUFFIXES]
+        return standard + unrest + ['AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
 
     def executable(self, params, paths):
         return paths.find_tool(params.get('phyrust_path', ''), (exe_name('phyrust'),))
@@ -44,6 +48,8 @@ class PhyRust(Engine):
             issues.append(Issue('error', 'phyrust_missing_parts'))
         method = param_text(params, 'support_method', '0')
         if method not in ('bootstrap', 'tbe', 'sh-alrt', 'abayes', '0'):
+            issues.append(Issue('error', 'invalid_support'))
+        elif model.startswith('UNREST') and method in ('tbe', 'sh-alrt', 'abayes'):
             issues.append(Issue('error', 'invalid_support'))
         search = param_text(params, 'phyrust_search', 'NNI')
         guided_ok = datatype == 'aa' and not model.startswith('AUTO-') and model != 'PARTITIONED'
@@ -151,14 +157,17 @@ class PhyRust(Engine):
 
         prefix = outputs.stats[:-len('stats')] if outputs.stats.endswith('stats') else ''
         if prefix:
-            for suffix, stat_key, floats in (
-                ('composition.tsv', 'composition', ('chi2', 'p_value')),
-                ('tests.tsv', 'topology_tests', ('lnL', 'deltaL', 'p_KH', 'p_SH', 'c_ELW')),
+            for suffix, stat_key, ints, floats in (
+                ('composition.tsv', 'composition', ('sites', 'df'), ('chi2', 'p_value')),
+                ('tests.tsv', 'topology_tests', ('rank',), ('lnL', 'deltaL', 'p_KH', 'p_SH', 'c_ELW')),
+                ('roots.tsv', 'roots', ('edge',), ('lnL', 'deltaL', 'root_prob', 'position')),
             ):
                 try:
                     with open(prefix + suffix, encoding='utf8', newline='') as stream:
                         parsed_rows = []
                         for row in csv.DictReader(stream, delimiter='\t', quoting=csv.QUOTE_NONE):
+                            for key in ints:
+                                row[key] = int(row[key])
                             for key in floats:
                                 row[key] = float(row[key])
                             parsed_rows.append(row)

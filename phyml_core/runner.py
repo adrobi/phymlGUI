@@ -216,7 +216,7 @@ class PipelineRunner:
         existing = [phylip, outputs.tree, outputs.stats, outputs.boot_trees, outputs.log]
         if engine.key == 'phyrust':
             existing.extend(phylip + '.phyrust.' + suffix for suffix in
-                            ('composition.tsv', 'tests.tsv'))
+                            ('composition.tsv', 'tests.tsv', 'roots.tsv'))
             if self._params.get('phyrust_search') == 'GUIDED':
                 existing.extend(phylip + '.phyrust.' + suffix for suffix in
                                 ('ensemble.tsv', 'ensemble.nwk', 'medoid.nwk'))
@@ -298,7 +298,7 @@ class PipelineRunner:
         if engine.key == 'phyrust':
             if parsed.get('model') == 'PARTITIONED':
                 stats.update({k: v for k, v in parsed.items() if k.startswith(('partition.', 'partition_rate.', 'parameters.', 'frequencies.', 'pinv.', 'gamma.', 'freerate.', 'criterion.'))})
-            stats.update({k: parsed[k] for k in ('pinv', 'freerate', 'support_method', 'composition_failed', 'composition', 'topology_tests', 'signals', 'starts', 'search', 'start_lnL', 'criterion', 'selection_basis', 'frequencies', 'guided', 'max_starts', 'unique_topologies', 'medoid_rank', 'mixture') if k in parsed})
+            stats.update({k: parsed[k] for k in ('pinv', 'freerate', 'support_method', 'composition_failed', 'composition', 'topology_tests', 'rooted', 'root_edge', 'root_prob', 'root_position', 'roots', 'signals', 'starts', 'search', 'start_lnL', 'criterion', 'selection_basis', 'frequencies', 'guided', 'max_starts', 'unique_topologies', 'medoid_rank', 'mixture') if k in parsed})
         return tree, stats
 
     def _execute(self, argv: List[str], cancel_key: str, show_output: bool) -> int:

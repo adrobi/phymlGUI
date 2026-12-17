@@ -336,3 +336,140 @@ def test_phase2_matrices_freerate_support_and_diagnostics(tmp_path):
             iq_lnl = next(float(line.split(':')[1].split()[0]) for line in iq_txt.splitlines()
                           if line.startswith('Log-likelihood of the tree:'))
             assert pr_lnl == pytest.approx(iq_lnl, abs=1e-4), f'{model}: PhyRust={pr_lnl} vs IQ-TREE={iq_lnl}'
+
+
+def test_phase3_c10_c20_profile_mixtures_and_iqtree_crosscheck(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    assert exe
+
+    aa_src = tmp_path / 'aa_mix.fa'
+    aa_src.write_text(
+        '>a\nARNDCQEGHILKMFPSTWYVARNDCQEGHI\n'
+        '>b\nVRNDCQEGHILKMFPSTWYVARNDCQEGHI\n'
+        '>c\nGYNDCQEGHILKMFPSTWYVLKMFPSTWYV\n'
+        '>d\nYYNDCQEGHILKMFPSTWYVLKMFPSTWYV\n'
+    )
+    # 1. Verify C10, C20, C10+G4, Q.PFAM+C10+R3 end-to-end via engine.command & parse_stats.
+    for model, mix_tag in (('LG+C10', 'C10'), ('LG+C20', 'C20'), ('Q.PFAM+C10+R3', 'C10')):
+        params = dict(datatype='aa', model=model, support_method='0', mpi_np='2')
+        assert not engine.validate(params, paths)
+        subprocess.run(engine.command(exe, str(aa_src), params), check=True)
+        stats = engine.parse_stats(engine.outputs(str(aa_src)))
+        assert stats['model'] == model
+        assert stats['mixture'] == mix_tag
+        assert float(stats['lnL']) < 0
+
+    # 2. Exact IQ-TREE 2 cross-check on fixed tree for LG+C10 and LG+C20 (uniform fixed weights).
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    if iqtree:
+        for mix_tag, dat_file in (('C10', ROOT / 'phyrust' / 'matrices' / 'c10.dat'),
+                                  ('C20', ROOT / 'phyrust' / 'matrices' / 'c20.dat')):
+            model = f'LG+{mix_tag}'
+            subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', model, '--no-signals'], check=True)
+            outputs = engine.outputs(str(aa_src))
+            pr_lnl = float(engine.parse_stats(outputs)['lnL'])
+            weights = [line.split()[0] for line in dat_file.read_text(encoding='utf-8').splitlines() if line.strip()]
+            fmix = ','.join(f'{mix_tag}pi{i+1}:1:{w}' for i, w in enumerate(weights))
+            prefix = str(tmp_path / f'iq_{mix_tag}')
+            subprocess.run(
+                [iqtree, '-s', str(aa_src), '-m', f'LG+FMIX{{{fmix}}}',
+                 '-te', outputs.tree, '-blfix', '-pre', prefix, '-redo', '-quiet'],
+                capture_output=True, text=True, check=True,
+            )
+            iq_txt = Path(prefix + '.iqtree').read_text(encoding='utf-8')
+            iq_lnl = next(float(line.split(':')[1].split()[0]) for line in iq_txt.splitlines()
+                          if line.startswith('Log-likelihood of the tree:'))
+            assert pr_lnl == pytest.approx(iq_lnl, abs=1e-3), f'{model}: PhyRust={pr_lnl} vs IQ-TREE={iq_lnl}'
+
+
+def test_phase3_unrest_ml_rooting_verified_by_scipy(tmp_path):
+    import ast
+    import numpy as np
+    from scipy.linalg import expm
+    from scipy.stats import gamma as scipy_gamma
+
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    assert exe
+
+    dna_src = tmp_path / 'unrest.fa'
+    seqs = {
+        't1': 'AAAAAAAAAACCCCCCCCCCGGGGGGGGGGTTTTTTTTTTACGTACGT',
+        't2': 'AAAAAGGGGGCCCCCTTTTTGGGGGGGGGGTTTTTTTTTTACGTACGA',
+        't3': 'GGGGGGGGGGTTTTTTTTTTGGGGGGGGGGTTTTTTTTTTTGCAACGT',
+        't4': 'GGGGGGGGGGTTTTTTTTTTAAAAAAAAAACCCCCCCCCCGGCAACGT',
+        't5': 'CCCCCCCCCCGGGGGGGGGGAAAAAAAAAATTTTTTTTTTCCGGAATT',
+    }
+    dna_src.write_text(''.join(f'>{k}\n{v}\n' for k, v in seqs.items()))
+
+    # Validate UNREST rejects unsupported branch support methods.
+    bad = engine.validate(dict(datatype='nt', model='UNREST+G4', support_method='abayes'), paths)
+    assert any(issue.key == 'invalid_support' for issue in bad)
+
+    pairs = [(0, 1), (0, 2), (0, 3), (1, 0), (1, 2), (1, 3),
+             (2, 0), (2, 1), (2, 3), (3, 0), (3, 1), (3, 2)]
+    base_idx = {'A': 0, 'C': 1, 'G': 2, 'T': 3}
+
+    for model in ('UNREST', 'UNREST+G4'):
+        params = dict(datatype='nt', model=model, support_method='0', mpi_np='2')
+        assert not engine.validate(params, paths)
+        subprocess.run(engine.command(exe, str(dna_src), params), check=True)
+        outputs = engine.outputs(str(dna_src))
+        stats = engine.parse_stats(outputs)
+        assert stats['model'] == model
+        assert stats['rooted'] == 'true'
+        assert 'roots' in stats and len(stats['roots']) == 2 * len(seqs) - 3
+        prob_sum = sum(r['root_prob'] for r in stats['roots'])
+        assert prob_sum == pytest.approx(1.0, abs=1e-4)
+        assert stats['roots'][0]['deltaL'] == pytest.approx(0.0, abs=1e-6)
+        assert 'composition' in stats and len(stats['composition']) == len(seqs)
+
+        # Independently recompute directed rooted lnL from rooted Newick + unrest_rates via scipy.linalg.expm.
+        tree = Phylo.read(outputs.tree, 'newick')
+        assert len(tree.root.clades) == 2  # binary rooted Newick
+        rates = ast.literal_eval(stats['unrest_rates'])
+        Q = np.zeros((4, 4))
+        for r, (i, j) in zip(rates, pairs):
+            Q[i, j] = r
+        for i in range(4):
+            Q[i, i] = -Q[i].sum()
+        A = Q.T.copy()
+        A[3, :] = 1.0
+        pi = np.linalg.solve(A, np.array([0.0, 0.0, 0.0, 1.0]))
+        Q_norm = Q / (-np.dot(pi, np.diag(Q)))
+
+        if 'gamma' in stats:
+            alpha = float(stats['gamma'])
+            bounds = [0.0] + [scipy_gamma.ppf(i / 4.0, alpha, scale=1.0 / alpha) for i in (1, 2, 3)] + [np.inf]
+            rate_classes = []
+            for lo, hi in zip(bounds[:-1], bounds[1:]):
+                cdf_hi = 1.0 if np.isinf(hi) else scipy_gamma.cdf(hi, alpha + 1.0, scale=1.0 / alpha)
+                cdf_lo = 0.0 if lo == 0.0 else scipy_gamma.cdf(lo, alpha + 1.0, scale=1.0 / alpha)
+                rate_classes.append((4.0 * (cdf_hi - cdf_lo), 0.25))
+        else:
+            rate_classes = [(1.0, 1.0)]
+
+        n_sites = len(next(iter(seqs.values())))
+        site_p = np.zeros(n_sites)
+        for rate, weight in rate_classes:
+            def prune(clade):
+                if clade.is_terminal():
+                    arr = np.zeros((n_sites, 4))
+                    s = seqs[clade.name]
+                    for idx_s, ch in enumerate(s):
+                        arr[idx_s, base_idx[ch]] = 1.0
+                    return arr
+                acc = np.ones((n_sites, 4))
+                for child in clade.clades:
+                    P = expm(Q_norm * (child.branch_length * rate))
+                    acc *= prune(child) @ P.T
+                return acc
+            root_l = prune(tree.root)
+            site_p += weight * (root_l @ pi)
+        scipy_lnl = float(np.log(site_p).sum())
+        assert float(stats['lnL']) == pytest.approx(scipy_lnl, abs=1e-5), (
+            f'{model}: PhyRust={stats["lnL"]} vs SciPy={scipy_lnl}'
+        )

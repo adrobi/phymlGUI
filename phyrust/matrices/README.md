@@ -9,3 +9,9 @@ The first 210 numeric values of each PAML/QMaker table are embedded in PhyRust. 
 - `mtrev.dat` (**mtREV**): Adachi & Hasegawa (1996), *Model of amino acid substitution in proteins encoded by mitochondrial DNA*, J. Mol. Evol. 42:459–468.
 - `cprev.dat` (**cpREV**): Adachi et al. (2000), *Plastid genome phylogeny and a model of amino acid substitution for proteins encoded by chloroplast DNA*, J. Mol. Evol. 50:348–358.
 - `qpfam.dat` (**Q.pfam**): Minh, Dang, Vinh, Lanfear & Woodhams (2021), *QMaker: Fast and accurate method to estimate empirical models of protein evolution*, Syst. Biol. 70:1046–1060.
+
+## Site-heterogeneous profile mixtures
+
+Each line of `c10.dat` and `c20.dat` contains a mixture weight followed by 20 amino-acid equilibrium frequencies in `ARNDCQEGHILKMFPSTWYV` order.
+
+- `c10.dat` (**+C10**) and `c20.dat` (**+C20**): Quang, Gascuel & Lartillot (2008), *Empirical profile mixture models for phylogenetic reconstruction*, Bioinformatics 24:2317–2327.

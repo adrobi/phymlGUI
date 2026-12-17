@@ -6,7 +6,7 @@ use crate::{
     tree::{Nni, Supports, Tree},
     Args,
 };
-use nalgebra::{DMatrix as Mat, DVector as DVec, SymmetricEigen};
+use nalgebra::{DMatrix as Mat, DVector as DVec};
 type VecD = DVec<f64>;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
@@ -62,6 +62,7 @@ pub fn canonical(name: &str) -> Result<String, String> {
     let base = matrices::normalize_base(raw_base);
     let mut seen = HashSet::new();
     let mut r_mod: Option<&str> = None;
+    let mut c_mod: Option<&str> = None;
     for raw_mod in fields {
         let modifier = match raw_mod.to_ascii_uppercase().as_str() {
             "F" => "F",
@@ -70,6 +71,8 @@ pub fn canonical(name: &str) -> Result<String, String> {
             "R2" => "R2",
             "R3" => "R3",
             "R4" => "R4",
+            "C10" => "C10",
+            "C20" => "C20",
             _ => return Err(format!("invalid modifier in {name}")),
         };
         if !seen.insert(modifier) {
@@ -81,9 +84,25 @@ pub fn canonical(name: &str) -> Result<String, String> {
             }
             r_mod = Some(modifier);
         }
+        if modifier.starts_with('C') {
+            if c_mod.is_some() {
+                return Err(format!("conflicting profile mixture modifiers in {name}"));
+            }
+            c_mod = Some(modifier);
+        }
     }
     if r_mod.is_some() && seen.contains("G4") {
         return Err(format!("cannot combine +G4 and +R in {name}"));
+    }
+    if c_mod.is_some() {
+        if !matrices::is_protein_base(&base) || base == "LGWAG" {
+            return Err(format!(
+                "profile mixture +C10/+C20 requires a single protein matrix in {name}"
+            ));
+        }
+        if seen.contains("F") {
+            return Err(format!("cannot combine +C10/+C20 with +F in {name}"));
+        }
     }
     let mut model = if DNA.contains(&base.as_str()) && seen.remove("F") {
         match base.as_str() {
@@ -95,7 +114,7 @@ pub fn canonical(name: &str) -> Result<String, String> {
     } else {
         base
     };
-    for modifier in ["F", "I", "G4", "R2", "R3", "R4"] {
+    for modifier in ["C10", "C20", "F", "I", "G4", "R2", "R3", "R4"] {
         if seen.contains(modifier) {
             model.push('+');
             model.push_str(modifier);
@@ -198,6 +217,70 @@ fn parse(text: &str, n: usize) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
+/// Classical cyclic Jacobi symmetric eigensolver: guaranteed machine-precision
+/// orthogonality even for extreme profile mixtures (e.g., C10/C20) where QR
+/// deflation in `nalgebra::SymmetricEigen` can lose accuracy.
+fn jacobi_eigen(mut a: Mat<f64>) -> (Mat<f64>, VecD) {
+    let n = a.nrows();
+    let mut v = Mat::identity(n, n);
+    let diag_scale = a
+        .diagonal()
+        .iter()
+        .fold(1.0_f64, |acc, &x| acc.max(x.abs()));
+    let tol = 1e-15 * diag_scale;
+    for _ in 0..100 {
+        let mut max_off = 0.0_f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                max_off = max_off.max(a[(p, q)].abs());
+            }
+        }
+        if max_off <= tol {
+            break;
+        }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[(p, q)];
+                if apq.abs() <= tol * 1e-2 {
+                    continue;
+                }
+                let app = a[(p, p)];
+                let aqq = a[(q, q)];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + tau.hypot(1.0))
+                } else {
+                    -1.0 / (-tau + tau.hypot(1.0))
+                };
+                let c = 1.0 / t.hypot(1.0);
+                let s = t * c;
+                a[(p, p)] = app - t * apq;
+                a[(q, q)] = aqq + t * apq;
+                a[(p, q)] = 0.0;
+                a[(q, p)] = 0.0;
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp = a[(r, p)];
+                        let arq = a[(r, q)];
+                        let nrp = c * arp - s * arq;
+                        let nrq = s * arp + c * arq;
+                        a[(r, p)] = nrp;
+                        a[(p, r)] = nrp;
+                        a[(r, q)] = nrq;
+                        a[(q, r)] = nrq;
+                    }
+                    let vrp = v[(r, p)];
+                    let vrq = v[(r, q)];
+                    v[(r, p)] = c * vrp - s * vrq;
+                    v[(r, q)] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+    let vals = VecD::from_fn(n, |i, _| a[(i, i)]);
+    (v, vals)
+}
+
 #[derive(Clone)]
 struct Kernel {
     root: VecD,
@@ -224,20 +307,20 @@ impl Kernel {
             }
         }
         let scale = -root.dot(&sym.diagonal());
-        let eig = SymmetricEigen::new(sym / scale);
+        let (eigenvectors, eigenvalues) = jacobi_eigen(sym / scale);
         let root = root.map(f64::sqrt);
         let (left_ev_20, right_ev_20) = if n == 20 {
             let mut left = [0.0; 400];
             let mut right = [0.0; 400];
             for k in 0..20 {
                 for i in 0..20 {
-                    left[k * 20 + i] = eig.eigenvectors[(i, k)] / root[i];
+                    left[k * 20 + i] = eigenvectors[(i, k)] / root[i];
                 }
             }
             for j in 0..20 {
                 let rj = root[j];
                 for k in 0..20 {
-                    right[j * 20 + k] = eig.eigenvectors[(j, k)] * rj;
+                    right[j * 20 + k] = eigenvectors[(j, k)] * rj;
                 }
             }
             (Some(left), Some(right))
@@ -246,8 +329,8 @@ impl Kernel {
         };
         Self {
             root,
-            basis: eig.eigenvectors,
-            lambda: eig.eigenvalues,
+            basis: eigenvectors,
+            lambda: eigenvalues,
             left_ev_20,
             right_ev_20,
         }
@@ -293,8 +376,8 @@ struct Block {
     concurrent_starts: usize,
     data: Patterns,
     tips: Vec<u32>,
-    kernel: Kernel,
-    second: Option<Kernel>,
+    kernels: Vec<(Kernel, f64)>,
+    mixture: Option<&'static str>,
     pi: Vec<f64>,
     rates: Vec<f64>,
     groups: Vec<Vec<usize>>,
@@ -337,7 +420,7 @@ impl Block {
         let name = model.split('+').next().unwrap();
         if name == "LGWAG" {
             let mut lg = Self::new(&model.replacen(name, "LG", 1), data);
-            let wag = Self::new(
+            let mut wag = Self::new(
                 &model.replacen(name, "WAG", 1),
                 Patterns {
                     n: lg.data.n,
@@ -350,7 +433,10 @@ impl Block {
             for (p, q) in lg.invariant.iter_mut().zip(wag.invariant) {
                 *p = (*p + q) * 0.5;
             }
-            lg.second = Some(wag.kernel);
+            let k_lg = lg.kernels.remove(0).0;
+            let k_wag = wag.kernels.remove(0).0;
+            lg.kernels = vec![(k_lg, 0.5), (k_wag, 0.5)];
+            lg.mixture = Some("LG:0.5,WAG:0.5");
             return lg;
         }
         let (mut pi, rates) = if let Some((pi, r)) = matrices::load_table(name) {
@@ -370,23 +456,48 @@ impl Block {
             "GTR" => (0..5).map(|i| vec![i]).collect(),
             _ => vec![],
         };
-        if model.contains("+F") {
-            pi.fill(0.);
-            for (col, w) in &data.columns {
-                for &mask in col {
-                    if mask.is_power_of_two() {
-                        pi[mask.trailing_zeros() as usize] += *w as f64;
+        let profile_mix = if model.contains("+C20") {
+            Some("C20")
+        } else if model.contains("+C10") {
+            Some("C10")
+        } else {
+            None
+        };
+        let (kernels, mixture) = if let Some(mix_name) = profile_mix {
+            let profiles = matrices::load_profiles(mix_name).expect("known profile mixture");
+            pi.fill(0.0);
+            let mut ks = Vec::with_capacity(profiles.len());
+            for (w, prof) in profiles {
+                for (dst, &src) in pi.iter_mut().zip(&prof) {
+                    *dst += w * src;
+                }
+                ks.push((Kernel::new(&prof, &rates), w));
+            }
+            let sum: f64 = pi.iter().sum();
+            for p in &mut pi {
+                *p /= sum;
+            }
+            (ks, Some(mix_name))
+        } else {
+            if model.contains("+F") {
+                pi.fill(0.);
+                for (col, w) in &data.columns {
+                    for &mask in col {
+                        if mask.is_power_of_two() {
+                            pi[mask.trailing_zeros() as usize] += *w as f64;
+                        }
                     }
                 }
+                for p in &mut pi {
+                    *p = p.max(1e-6);
+                }
             }
+            let sum: f64 = pi.iter().sum();
             for p in &mut pi {
-                *p = p.max(1e-6);
+                *p /= sum;
             }
-        }
-        let sum: f64 = pi.iter().sum();
-        for p in &mut pi {
-            *p /= sum;
-        }
+            (vec![(Kernel::new(&pi, &rates), 1.0)], None)
+        };
         let invariant = data
             .columns
             .iter()
@@ -408,8 +519,8 @@ impl Block {
         }
         Self {
             concurrent_starts: 1,
-            second: None,
-            kernel: Kernel::new(&pi, &rates),
+            kernels,
+            mixture,
             data,
             tips,
             pi,
@@ -480,7 +591,7 @@ fn class_dots(coeff: &Mat<f64>, exp: &VecD, mut visit: impl FnMut(usize, f64)) {
 }
 
 struct Component {
-    second: bool,
+    kernel_idx: usize,
     coeff: Mat<f64>,
     rate: f64,
     scale: Vec<f64>,
@@ -508,10 +619,11 @@ type BlockCache = Vec<ClassCache>;
 // Every retained profile owns a disjoint downward path of stride
 // internal nodes. The worst-case retained count is floor((n-2)/stride).
 fn stride(b: &Block) -> usize {
-    if b.data.n < 256 || b.pi.len() != 20 || (b.alpha.is_none() && b.freerate.is_none()) {
+    if b.data.n < 256 || b.pi.len() != 20 || b.categories() <= 1 {
         return 1;
     }
-    let dense = (b.data.n - 2) as u128 * b.data.columns.len() as u128 * 21 * 4 * 8;
+    let dense =
+        (b.data.n - 2) as u128 * b.data.columns.len() as u128 * 21 * b.categories() as u128 * 8;
     if dense > 2 * 1024 * 1024 * 1024 {
         4
     } else {
@@ -950,6 +1062,9 @@ impl Pruning<'_> {
     }
 }
 impl Block {
+    fn primary_kernel(&self) -> &Kernel {
+        &self.kernels[0].0
+    }
     fn categories(&self) -> usize {
         let base = if let Some(fr) = &self.freerate {
             fr.len()
@@ -958,10 +1073,10 @@ impl Block {
         } else {
             1
         };
-        base * (1 + usize::from(self.second.is_some()))
+        base * self.kernels.len()
     }
-    /// Variable rate classes as `(is_second_kernel, effective_rate, weight)`.
-    fn rate_classes(&self) -> Vec<(bool, f64, f64)> {
+    /// Variable rate classes as `(kernel_idx, effective_rate, weight)`.
+    fn rate_classes(&self) -> Vec<(usize, f64, f64)> {
         let pinv = self.pinv.unwrap_or(0.);
         let var = 1. - pinv;
         let base: Vec<(f64, f64)> = if let Some(fr) = &self.freerate {
@@ -973,25 +1088,16 @@ impl Block {
         } else {
             vec![(1. / var, var)]
         };
-        if self.second.is_some() {
-            let mut out = Vec::with_capacity(base.len() * 2);
-            for &(r, w) in &base {
-                out.push((false, r, w * 0.5));
+        let mut out = Vec::with_capacity(base.len() * self.kernels.len());
+        for (k_idx, &(_, kw)) in self.kernels.iter().enumerate() {
+            for &(r, rw) in &base {
+                out.push((k_idx, r, rw * kw));
             }
-            for &(r, w) in &base {
-                out.push((true, r, w * 0.5));
-            }
-            out
-        } else {
-            base.into_iter().map(|(r, w)| (false, r, w)).collect()
         }
+        out
     }
-    fn matrix(&self, second: bool) -> &Kernel {
-        if second {
-            self.second.as_ref().unwrap()
-        } else {
-            &self.kernel
-        }
+    fn matrix(&self, idx: usize) -> &Kernel {
+        &self.kernels[idx].0
     }
     fn terms(&self, t: &Tree, e: usize, cache: &mut [ClassCache]) -> Terms {
         let links = adjacency(t);
@@ -1010,8 +1116,10 @@ impl Block {
         let mut constant: Vec<_> = self.invariant.iter().map(|p| (pinv * p).ln()).collect();
         let mut scratch;
         let slots = if cache.is_empty() {
-            scratch = std::array::from_fn::<_, 8, _>(|_| ClassCache::new());
-            &mut scratch[..rate_spec.len()]
+            scratch = (0..rate_spec.len())
+                .map(|_| ClassCache::new())
+                .collect::<Vec<_>>();
+            &mut scratch[..]
         } else {
             cache
         };
@@ -1021,7 +1129,7 @@ impl Block {
         if shared {
             let planner = Pruning {
                 block: self,
-                kernel: &self.kernel,
+                kernel: self.primary_kernel(),
                 tree: t,
                 links,
                 rate: 1.,
@@ -1031,8 +1139,8 @@ impl Block {
             planner.plan(b, a, &slots[0], &mut changes);
         }
         let part_rate = self.part_rate;
-        let compute = |((second, r, w), entries): ((bool, f64, f64), &mut ClassCache)| {
-            let kernel = self.matrix(second);
+        let compute = |((kernel_idx, r, w), entries): ((usize, f64, f64), &mut ClassCache)| {
+            let kernel = self.matrix(kernel_idx);
             let rate = r * part_rate;
             let mut scale = vec![w.ln(); constant.len()];
             if shared {
@@ -1190,7 +1298,7 @@ impl Block {
             };
             pack_protein(&mut coeff);
             Component {
-                second,
+                kernel_idx,
                 coeff,
                 rate,
                 scale,
@@ -1199,8 +1307,10 @@ impl Block {
         // One independent cache per category. Indexed collection preserves
         // the order of the later floating-point reduction.
         let mut classes: Vec<_> = if rate_spec.len() > 1
-            && (constant.len() >= 256 || (t.n >= 256 && constant.len() >= 96))
-            && self.kernel.root.len() == 20
+            && (constant.len() >= 256
+                || (t.n >= 256 && constant.len() >= 96)
+                || (self.kernels.len() >= 10 && constant.len() >= 16))
+            && self.primary_kernel().root.len() == 20
             && rayon::current_num_threads() > 1
         {
             rate_spec
@@ -1237,7 +1347,10 @@ impl Block {
     fn site_log_likes(&self, terms: &Terms, x: f64) -> Vec<f64> {
         let mut probs = terms.constant.clone();
         for c in &terms.classes {
-            let exp = self.matrix(c.second).lambda.map(|v| (v * x * c.rate).exp());
+            let exp = self
+                .matrix(c.kernel_idx)
+                .lambda
+                .map(|v| (v * x * c.rate).exp());
             add_class(&c.coeff, &exp, &c.scale, &mut probs);
         }
         probs
@@ -1253,7 +1366,10 @@ impl Block {
             probs.clear();
             probs.extend_from_slice(&terms.constant);
             for c in &terms.classes {
-                let exp = self.matrix(c.second).lambda.map(|v| (v * x * c.rate).exp());
+                let exp = self
+                    .matrix(c.kernel_idx)
+                    .lambda
+                    .map(|v| (v * x * c.rate).exp());
                 add_class(&c.coeff, &exp, &c.scale, probs);
             }
             terms.offset
@@ -1278,7 +1394,7 @@ impl Block {
             h.resize(len, 0.);
             h[..len].fill(0.);
             for c in &terms.classes {
-                let lambda = &self.matrix(c.second).lambda;
+                let lambda = &self.matrix(c.kernel_idx).lambda;
                 if c.coeff.nrows() == 20 && crate::simd::enabled() {
                     let f0: [f64; 20] = std::array::from_fn(|i| (lambda[i] * x * c.rate).exp());
                     let f1: [f64; 20] = std::array::from_fn(|i| f0[i] * lambda[i] * c.rate);
@@ -1344,7 +1460,7 @@ impl Block {
     }
 
     fn score(&self, t: &Tree) -> f64 {
-        if cfg!(feature = "reference") || self.kernel.left_ev_20.is_none() {
+        if cfg!(feature = "reference") || self.primary_kernel().left_ev_20.is_none() {
             return self.eval(&self.terms(t, 0, &mut []), t.edges[0].length);
         }
         let [a, b] = t.edges[0].ends;
@@ -1354,8 +1470,8 @@ impl Block {
         let pinv = self.pinv.unwrap_or(0.);
         let part_rate = self.part_rate;
         let m = self.data.columns.len();
-        let compute = |(second, r, w): (bool, f64, f64)| {
-            let kernel = self.matrix(second);
+        let compute = |(kernel_idx, r, w): (usize, f64, f64)| {
+            let kernel = self.matrix(kernel_idx);
             let rate = r * part_rate;
             let mut scale = vec![w.ln(); m];
             let mut pruning = Pruning {
@@ -1382,12 +1498,14 @@ impl Block {
             }
             logs
         };
-        let class_logs: Vec<Vec<f64>> =
-            if rate_spec.len() > 1 && (m >= 64 || t.n >= 64) && rayon::current_num_threads() > 1 {
-                rate_spec.into_par_iter().map(compute).collect()
-            } else {
-                rate_spec.into_iter().map(compute).collect()
-            };
+        let class_logs: Vec<Vec<f64>> = if rate_spec.len() > 1
+            && (m >= 64 || t.n >= 64 || (self.kernels.len() >= 10 && m >= 16))
+            && rayon::current_num_threads() > 1
+        {
+            rate_spec.into_par_iter().map(compute).collect()
+        } else {
+            rate_spec.into_iter().map(compute).collect()
+        };
         let mut total = 0.;
         for (j, (_, w)) in self.data.columns.iter().enumerate() {
             let inv_log = if pinv > 0. && self.invariant[j] > 0. {
@@ -1415,13 +1533,13 @@ impl Block {
                 for &i in &group {
                     r[i] = v;
                 }
-                self.kernel = Kernel::new(&self.pi, &r);
+                self.kernels[0].0 = Kernel::new(&self.pi, &r);
                 self.score(t)
             });
             for i in group {
                 cand[i] = best;
             }
-            self.kernel = Kernel::new(&self.pi, &cand);
+            self.kernels[0].0 = Kernel::new(&self.pi, &cand);
             self.rates = cand;
         }
         if let Some(a) = self.alpha {
@@ -1611,8 +1729,8 @@ fn refresh_node(
         }
         let rate_spec = b.rate_classes();
         let part_rate = b.part_rate;
-        let update = |((second, r, _), entries): ((bool, f64, f64), &mut ClassCache)| {
-            let kernel = b.matrix(second);
+        let update = |((kernel_idx, r, _), entries): ((usize, f64, f64), &mut ClassCache)| {
+            let kernel = b.matrix(kernel_idx);
             let pruning = Pruning {
                 block: b,
                 kernel,
@@ -1624,8 +1742,10 @@ fn refresh_node(
             pruning.rebuild(u, kids, entries);
         };
         if rate_spec.len() > 1
-            && (b.data.columns.len() >= 256 || (t.n >= 256 && b.data.columns.len() >= 96))
-            && b.kernel.root.len() == 20
+            && (b.data.columns.len() >= 256
+                || (t.n >= 256 && b.data.columns.len() >= 96)
+                || (b.kernels.len() >= 10 && b.data.columns.len() >= 16))
+            && b.primary_kernel().root.len() == 20
             && rayon::current_num_threads() > 1
         {
             rate_spec
@@ -2723,8 +2843,8 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         if args.proportional && partitioned {
             writeln!(stats, "partition_rate.{}={:.6}", p.name, x.part_rate)?;
         }
-        if x.second.is_some() {
-            writeln!(stats, "mixture{suffix}=LG:0.5,WAG:0.5")?;
+        if let Some(mix) = x.mixture {
+            writeln!(stats, "mixture{suffix}={mix}")?;
         }
         if aa {
             writeln!(stats, "frequencies{suffix}={:?}", x.pi)?;
@@ -2879,7 +2999,7 @@ mod tests {
                 check(&tree,e);
             }
             let mut scales=vec![0.;b.data.columns.len()];
-            let mut pruning=Pruning{block:&b,kernel:&b.kernel,tree:&t,links:&adjacency(&t),rate:1.2,scale:&mut scales};
+            let mut pruning=Pruning{block:&b,kernel:b.primary_kernel(),tree:&t,links:&adjacency(&t),rate:1.2,scale:&mut scales};
             for tip in 0..t.n {
                 let full=pruning.plain(tip,t.n);
                 let dense=pruning.project(tip,0.5,Some(&full));
@@ -2935,10 +3055,10 @@ mod tests {
         assert_eq!(a.rows[3][..4], [12, 96, 1536, (1 << 20) - 1]);
         for name in ["LG", "WAG", "POISSON"] {
             let b = Block::new(name, a.patterns(0));
-            let p = b.kernel.projection(0.2);
-            let pi = b.kernel.root.map(|x| x * x);
+            let p = b.primary_kernel().projection(0.2);
+            let pi = b.primary_kernel().root.map(|x| x * x);
             assert!((pi.sum() - 1.).abs() < 1e-12);
-            let q = b.kernel.projection(1e-7);
+            let q = b.primary_kernel().projection(1e-7);
             assert!(((1. - pi.dot(&q.diagonal())) / 1e-7 - 1.).abs() < 1e-5);
             for i in 0..20 {
                 assert!((p.row(i).sum() - 1.).abs() < 1e-12);
@@ -3574,14 +3694,14 @@ fn protein_tips_and_scales_match_scalar_masks() {
     let mut logs = vec![0.; masks.len()];
     let pruning = Pruning {
         block: &b,
-        kernel: &b.kernel,
+        kernel: b.primary_kernel(),
         tree: &tree,
         links: &links,
         rate: 1.,
         scale: &mut logs,
     };
     let mut value = pruning.project(0, 0.07, None);
-    let p = b.kernel.projection(0.07);
+    let p = b.primary_kernel().projection(0.07);
     let mut expected = Mat::from_fn(20, masks.len(), |i, j| {
         (0..20)
             .filter(|k| masks[j] & (1 << k) != 0)
@@ -3710,7 +3830,7 @@ fn shared_plan_marks_only_affected_ancestors() {
         let links = adjacency(tree);
         let pruning = Pruning {
             block: &b,
-            kernel: &b.kernel,
+            kernel: b.primary_kernel(),
             tree,
             links: &links,
             rate: 1.,
@@ -3742,10 +3862,10 @@ fn new_empirical_matrices_freerate_and_proportional_partitions() {
     let data = a.patterns(0);
     for name in ["JTT", "VT", "MTREV", "CPREV", "Q.PFAM"] {
         let b = Block::new(name, data.clone());
-        let p = b.kernel.projection(0.25);
-        let pi = b.kernel.root.map(|x| x * x);
+        let p = b.primary_kernel().projection(0.25);
+        let pi = b.primary_kernel().root.map(|x| x * x);
         assert!((pi.sum() - 1.).abs() < 1e-12, "{name}");
-        let q = b.kernel.projection(1e-7);
+        let q = b.primary_kernel().projection(1e-7);
         assert!(
             ((1. - pi.dot(&q.diagonal())) / 1e-7 - 1.).abs() < 1e-4,
             "{name}"
@@ -3794,4 +3914,89 @@ fn new_empirical_matrices_freerate_and_proportional_partitions() {
     assert!(after_prop >= before_prop - 1e-6);
     assert!(blocks[1].part_rate > blocks[0].part_rate);
     assert!(((blocks[0].part_rate + blocks[1].part_rate) * 0.5 - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn profile_mixtures_c10_c20_match_iqtree_and_derivatives() {
+    assert_eq!(canonical("LG+G4+C10").unwrap(), "LG+C10+G4");
+    assert_eq!(canonical("Q.pfam+R3+C20").unwrap(), "Q.PFAM+C20+R3");
+    assert!(canonical("LG+C10+C20").is_err());
+    assert!(canonical("LG+C10+F").is_err());
+    assert!(canonical("LGWAG+C10").is_err());
+    assert!(canonical("GTR+C10").is_err());
+    assert_eq!(parameters("LG+C10"), 0);
+    assert_eq!(parameters("LG+C20+G4"), 1);
+
+    let a = Alignment::read(
+        ">a\nARNDCQEGHILKMFPSTWYV\n>b\nVRNDCQEGHILKMFPSTWYV\n>c\nGYNDCQEGHILKMFPSTWYV\n>d\nYYNDCQEGHILKMFPSTWYV\n",
+        true,
+    )
+    .unwrap();
+    let data = a.patterns(0);
+    // Exact quartet ((a:0.1,b:0.1):0.05,c:0.2,d:0.2);
+    let mut t = Tree {
+        n: 4,
+        edges: vec![
+            crate::tree::Edge {
+                ends: [0, 4],
+                length: 0.1,
+            },
+            crate::tree::Edge {
+                ends: [1, 4],
+                length: 0.1,
+            },
+            crate::tree::Edge {
+                ends: [4, 5],
+                length: 0.05,
+            },
+            crate::tree::Edge {
+                ends: [2, 5],
+                length: 0.2,
+            },
+            crate::tree::Edge {
+                ends: [3, 5],
+                length: 0.2,
+            },
+        ],
+    };
+    let c10 = Block::new("LG+C10", data.clone());
+    assert_eq!(c10.categories(), 10);
+    // IQ-TREE 2 LG+FMIX{C10pi1..10} uniform rate exact reference: -100.6939
+    let ll_c10 = c10.score(&t);
+    assert!(
+        (ll_c10 - (-100.6939)).abs() < 1e-4,
+        "LG+C10 mismatch vs IQ-TREE 2: got {ll_c10}"
+    );
+    // Check analytical derivatives vs finite difference on C10.
+    let terms = c10.terms(&t, 2, &mut []);
+    let x = 0.05;
+    let [v0, g, h] = c10.derivatives(&terms, x).unwrap();
+    let eps = 1e-4;
+    let vp = c10.eval(&terms, x + eps);
+    let vm = c10.eval(&terms, x - eps);
+    assert!((v0 - ll_c10).abs() < 1e-10);
+    assert!((g - (vp - vm) / (2. * eps)).abs() < 1e-4);
+    assert!((h - (vp - 2. * v0 + vm) / (eps * eps)).abs() < 1e-2);
+
+    // Check LG+C10+G4 and LG+C20+G4 (40 and 80 classes) at alpha = 0.02 vs IQ-TREE 2.
+    let mut c10g4 = Block::new("LG+C10+G4", data.clone());
+    assert_eq!(c10g4.categories(), 40);
+    c10g4.alpha = Some(0.02);
+    let ll_c10g4 = c10g4.score(&t);
+    assert!(
+        (ll_c10g4 - (-92.6115)).abs() < 5e-3,
+        "LG+C10+G4 mismatch vs IQ-TREE 2: got {ll_c10g4}"
+    );
+
+    let mut c20g4 = Block::new("LG+C20+G4", data);
+    assert_eq!(c20g4.categories(), 80);
+    c20g4.alpha = Some(0.02);
+    let ll_c20g4 = c20g4.score(&t);
+    assert!(
+        (ll_c20g4 - (-92.4210)).abs() < 5e-3,
+        "LG+C20+G4 mismatch vs IQ-TREE 2: got {ll_c20g4}"
+    );
+    // Sweep optimization must improve likelihood cleanly with 80 classes.
+    let after = sweep(&mut t, std::slice::from_ref(&c20g4));
+    assert!(after >= ll_c20g4 - 1e-8);
 }

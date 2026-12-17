@@ -130,3 +130,57 @@ def test_phase2_controls_and_support_roundtrip(window, tmp_path):
     assert not window.params.pr_proportional.isHidden()
     extracted = presets.extract(window.get_current_config())
     assert extracted['phyrust_proportional'] is True and extracted['phyrust_scfl'] is True
+
+
+def test_phase3_models_and_diagnostic_tabs(window):
+    from phyml_core.runner import FileResult
+    window.engine_setting = 'phyrust'
+    window.update_models()
+    for datatype, model in (('aa', 'LG+C20+G4'), ('aa', 'Q.PFAM+C10+R3'), ('nt', 'UNREST+G4')):
+        window.params.set_params(dict(datatype=datatype, model=model))
+        assert window.get_current_config()['model'] == model
+
+    rp = window.result_tabs
+    # Initially all optional diagnostic tabs are hidden/absent.
+    assert rp.indexOf(rp.composition_tab) < 0
+    assert rp.indexOf(rp.tests_tab) < 0
+    assert rp.indexOf(rp.roots_tab) < 0
+
+    fake = FileResult(
+        file='demo.fa',
+        status='ok',
+        tree='((a:0.1,b:0.1):0.05,(c:0.2,d:0.2):0.05);',
+        stats={
+            'model': 'UNREST+G4', 'taxa': '4', 'lnL': '-120.5', 'gamma': '1.2', 'time': '0.1 seconds',
+            'rooted': 'true', 'root_edge': '2', 'root_prob': '0.842100', 'composition_failed': '1',
+            'signals': [dict(edge=2, length='0.05', sCF=80.0, sDF1=10.0, sDF2=10.0,
+                             sCF_L=82.5, sDF1_L=9.0, sDF2_L=8.5,
+                             used=1, sampled=1, decisive=10, A='a', B='b', C='c', D='d')],
+            'composition': [
+                dict(taxon='a', sites=100, chi2=1.2, df=3, p_value=0.75, status='passed'),
+                dict(taxon='d', sites=100, chi2=18.4, df=3, p_value=0.0003, status='failed'),
+            ],
+            'topology_tests': [
+                dict(rank=1, lnL=-120.5, deltaL=0.0, p_KH=0.81, p_SH=1.0, c_ELW=0.78),
+                dict(rank=2, lnL=-123.1, deltaL=2.6, p_KH=0.19, p_SH=0.22, c_ELW=0.22),
+            ],
+            'roots': [
+                dict(edge=2, lnL=-120.5, deltaL=0.0, root_prob=0.8421, position=0.5,
+                     left_taxa='a,b', right_taxa='c,d'),
+                dict(edge=0, lnL=-122.2, deltaL=1.7, root_prob=0.1579, position=0.3,
+                     left_taxa='a', right_taxa='b,c,d'),
+            ],
+        },
+    )
+    rp.show_stats(fake)
+    assert rp.indexOf(rp.signal_tab) >= 0
+    assert rp.indexOf(rp.composition_tab) >= 0 and rp.composition.rowCount() == 2
+    assert rp.indexOf(rp.tests_tab) >= 0 and rp.topology_tests.rowCount() == 2
+    assert rp.indexOf(rp.roots_tab) >= 0 and rp.roots.rowCount() == 2
+    assert not rp.signals.isColumnHidden(rp.signals.keys.index('sCF_L'))
+
+    # Clearing stats hides all diagnostic tabs cleanly.
+    rp.show_stats(None)
+    assert rp.indexOf(rp.composition_tab) < 0
+    assert rp.indexOf(rp.tests_tab) < 0
+    assert rp.indexOf(rp.roots_tab) < 0
