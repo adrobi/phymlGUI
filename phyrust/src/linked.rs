@@ -2311,6 +2311,68 @@ fn adaptive_spr(tree: &mut Tree, b: &[Block], score: &mut f64) {
     }
 }
 
+/// Iterated multi-radius SPR + batch-NNI polishing for short, noisy multi-taxon
+/// protein domains (e.g. Pfam domains with many taxa and <= 400 unique patterns)
+/// where shallow 8-round SPR leaves substantial likelihood on the table.
+fn deep_protein_spr(tree: &mut Tree, b: &mut [Block], score: &mut f64, seed: u64) {
+    const BANDS: [(usize, usize); 3] = [(2, 4), (2, 8), (5, 16)];
+    let mut rng = StdRng::seed_from_u64(seed);
+    for cycle in 0..2 {
+        let start_score = *score;
+        let mut workspace = SprWorkspace::new(b);
+        let mut band = 0usize;
+        let mut accepted = 0usize;
+        for _ in 0..28 {
+            if band >= BANDS.len() {
+                break;
+            }
+            let (lo, hi) = BANDS[band];
+            let mut trials = tree.spr_band(lo, hi, 384, &mut rng);
+            let estimates = workspace.rank(b, &mut trials);
+            let mut order: Vec<usize> = (0..estimates.len())
+                .filter(|&i| estimates[i].is_finite())
+                .collect();
+            order.sort_by(|&i, &j| estimates[j].total_cmp(&estimates[i]));
+            let mut best: Option<(Tree, f64)> = None;
+            let mut high = *score;
+            for idx in order.into_iter().take(12) {
+                let (trial, cut) = &mut trials[idx];
+                workspace.refit(b, trial, *cut);
+                let value: f64 = b.iter().map(|x| x.score(trial)).sum();
+                if value.is_finite() && value > high + 1e-4 {
+                    high = value;
+                    best = Some((trial.clone(), value));
+                }
+            }
+            if let Some((winner, value)) = best {
+                *tree = winner;
+                *score = value;
+                accepted += 1;
+                polish(tree, b, score);
+                band = 0;
+            } else {
+                band += 1;
+            }
+        }
+        drop(workspace);
+        if accepted > 0 {
+            for x in b.iter_mut() {
+                x.update(tree);
+            }
+            let mut trial = tree.clone();
+            sweep(&mut trial, b);
+            let exact: f64 = b.iter().map(|x| x.score(&trial)).sum();
+            if exact.is_finite() && exact > *score {
+                *tree = trial;
+                *score = exact;
+            }
+        }
+        if cycle == 0 && *score - start_score < 1.0 {
+            break;
+        }
+    }
+}
+
 fn blocks(a: &Alignment, parts: &[Part], rep: u64) -> Vec<Block> {
     let mut rng = StdRng::seed_from_u64(rep);
     parts
@@ -2482,6 +2544,15 @@ fn search_record(
                 &mut score,
                 18042 ^ rep.rotate_left(32) ^ index as u64,
             );
+            let total_patterns: usize = b.iter().map(|x| x.data.columns.len()).sum();
+            if t.n >= 40 && total_patterns <= 400 && (gappy || t.n >= 64) {
+                deep_protein_spr(
+                    &mut t,
+                    &mut b,
+                    &mut score,
+                    0xD33B_5920 ^ rep.rotate_left(17) ^ index as u64,
+                );
+            }
             if t.n >= 1000 {
                 if let Some((better, value)) = paired_protein(&t, &b, score) {
                     t = better;

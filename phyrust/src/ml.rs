@@ -4,6 +4,11 @@ use rayon::prelude::*;
 type Matrix = Matrix4<f64>;
 type Vector = Vector4<f64>;
 
+thread_local! {
+    static DNA_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>, Vec<f64>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
 #[derive(Clone)]
 pub struct Model {
     pub pi: Vector,
@@ -412,48 +417,60 @@ impl Tree {
                 }
             }
             let evaluate = |length: f64| {
-                let mut probs = inv_probs.clone();
-                for (rate, coeff, weights) in &var_classes {
-                    let exp = m.lambda.map(|l| (l * length * *rate).exp());
-                    for j in 0..n_sites {
-                        probs[j] += weights[j] * coeff[j].dot(&exp).max(0.);
+                DNA_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let probs = &mut scratch.0;
+                    probs.clear();
+                    probs.extend_from_slice(&inv_probs);
+                    for (rate, coeff, weights) in &var_classes {
+                        let exp = m.lambda.map(|l| (l * length * *rate).exp());
+                        for j in 0..n_sites {
+                            probs[j] += weights[j] * coeff[j].dot(&exp).max(0.);
+                        }
                     }
-                }
-                probs
-                    .iter()
-                    .zip(&d.columns)
-                    .map(|(prob, (_, w))| *w as f64 * prob.ln())
-                    .sum::<f64>()
+                    probs
+                        .iter()
+                        .zip(&d.columns)
+                        .map(|(prob, (_, w))| *w as f64 * prob.ln())
+                        .sum::<f64>()
+                })
             };
             let derivs = |length: f64| -> Option<[f64; 3]> {
-                let mut probs = inv_probs.clone();
-                let mut g_vec = vec![0.; n_sites];
-                let mut h_vec = vec![0.; n_sites];
-                for (rate, coeff, weights) in &var_classes {
-                    let f0 = m.lambda.map(|l| (l * length * *rate).exp());
-                    let f1 = f0.component_mul(&m.lambda) * *rate;
-                    let f2 = f1.component_mul(&m.lambda) * *rate;
-                    for j in 0..n_sites {
-                        let c = &coeff[j];
-                        let vp = c.dot(&f0);
-                        if !(vp > 0. && vp.is_finite()) {
-                            return None;
+                DNA_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let (probs, g_vec, h_vec) = &mut *scratch;
+                    probs.clear();
+                    probs.extend_from_slice(&inv_probs);
+                    g_vec.resize(n_sites, 0.);
+                    g_vec[..n_sites].fill(0.);
+                    h_vec.resize(n_sites, 0.);
+                    h_vec[..n_sites].fill(0.);
+                    for (rate, coeff, weights) in &var_classes {
+                        let f0 = m.lambda.map(|l| (l * length * *rate).exp());
+                        let f1 = f0.component_mul(&m.lambda) * *rate;
+                        let f2 = f1.component_mul(&m.lambda) * *rate;
+                        for j in 0..n_sites {
+                            let c = &coeff[j];
+                            let vp = c.dot(&f0);
+                            if !(vp > 0. && vp.is_finite()) {
+                                return None;
+                            }
+                            let w = weights[j];
+                            probs[j] += w * vp;
+                            g_vec[j] += w * c.dot(&f1);
+                            h_vec[j] += w * c.dot(&f2);
                         }
-                        let w = weights[j];
-                        probs[j] += w * vp;
-                        g_vec[j] += w * c.dot(&f1);
-                        h_vec[j] += w * c.dot(&f2);
                     }
-                }
-                let mut out = [0.; 3];
-                for (j, (_, w)) in d.columns.iter().enumerate() {
-                    let g = g_vec[j] / probs[j];
-                    let weight = *w as f64;
-                    out[0] += weight * probs[j].ln();
-                    out[1] += weight * g;
-                    out[2] += weight * (h_vec[j] / probs[j] - g * g);
-                }
-                out.iter().all(|v| v.is_finite()).then_some(out)
+                    let mut out = [0.; 3];
+                    for (j, (_, w)) in d.columns.iter().enumerate() {
+                        let g = g_vec[j] / probs[j];
+                        let weight = *w as f64;
+                        out[0] += weight * probs[j].ln();
+                        out[1] += weight * g;
+                        out[2] += weight * (h_vec[j] / probs[j] - g * g);
+                    }
+                    out.iter().all(|v| v.is_finite()).then_some(out)
+                })
             };
             let length = newton_1d(self.edges[i].length, derivs)
                 .map(|(x, _)| x)
@@ -753,10 +770,21 @@ pub(crate) fn joint_rates(
 }
 
 pub fn search(d: &Patterns, name: &str, count: usize, spr: bool) -> (Tree, Model, f64, Vec<f64>) {
-    let mut scores = Vec::new();
+    let starts: Vec<(usize, Tree)> = d.start().starts(count).into_iter().enumerate().collect();
+    let runs: Vec<(Tree, Model, f64)> = if starts.len() > 1 && rayon::current_num_threads() > 1 {
+        starts
+            .into_par_iter()
+            .map(|(i, start)| optimize(d, name, start, spr, 42 + i as u64))
+            .collect()
+    } else {
+        starts
+            .into_iter()
+            .map(|(i, start)| optimize(d, name, start, spr, 42 + i as u64))
+            .collect()
+    };
+    let mut scores = Vec::with_capacity(runs.len());
     let mut best = None;
-    for (i, start) in d.start().starts(count).into_iter().enumerate() {
-        let run = optimize(d, name, start, spr, 42 + i as u64);
+    for run in runs {
         scores.push(run.2);
         if best
             .as_ref()
@@ -776,11 +804,11 @@ pub fn search(d: &Patterns, name: &str, count: usize, spr: bool) -> (Tree, Model
                 break;
             }
             // The local changes can shift optimal lengths outside the five subtrees.
-            for _ in 0..10 {
+            for _ in 0..4 {
                 let previous = score;
                 tree.sweep(d, &model);
                 score = tree.score(d, &model, d.n);
-                if score - previous < 1e-7 {
+                if score - previous < 1e-6 {
                     break;
                 }
             }
@@ -858,31 +886,43 @@ fn optimize(d: &Patterns, name: &str, mut tree: Tree, spr: bool, seed: u64) -> (
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let mut model = Model::new(name, d);
     let mut score = tree.score(d, &model, d.n);
+    let mut need_model_opt = true;
     for pass in 0..12 {
         let previous = score;
         tree.sweep(d, &model);
-        for i in 0..model.dimensions {
-            let x = model.rates[model.rate_index(i)];
-            let mut candidate = model.clone();
-            let opt = maximize(x, 0.01, 100., |v| {
-                let mut trial = model.clone();
-                trial.set(i, v);
-                tree.score(d, &trial, d.n)
-            });
-            candidate.set(i, opt);
-            model = candidate;
+        if need_model_opt || pass <= 1 {
+            for i in 0..model.dimensions {
+                let x = model.rates[model.rate_index(i)];
+                let mut candidate = model.clone();
+                let opt = maximize(x, 0.01, 100., |v| {
+                    let mut trial = model.clone();
+                    trial.set(i, v);
+                    tree.score(d, &trial, d.n)
+                });
+                candidate.set(i, opt);
+                model = candidate;
+            }
+            model.optimize_mixture(&tree, d);
+            need_model_opt = false;
         }
-        model.optimize_mixture(&tree, d);
         score = tree.score(d, &model, d.n);
         let moved = improve(&mut tree, &mut score, &model, d, None);
+        let mut spr_moved = false;
         if spr && (!moved || pass == 11) {
             let mut radius = Radius::default();
             // Limit successful resets as well as unsuccessful expansions.
             for _ in 0..6 {
                 let (lo, hi) = radius.band();
-                let limit = if d.n < 80 { 512 } else { 96 };
+                let limit = if d.n < 32 {
+                    256
+                } else if d.n < 80 {
+                    160
+                } else {
+                    96
+                };
                 let moves = tree.spr_band(lo, hi, limit, &mut rng);
                 let better = improve(&mut tree, &mut score, &model, d, Some(moves));
+                spr_moved |= better;
                 if !radius.advance(better) {
                     // Cross a likelihood valley on a private copy. Never lose the incumbent.
                     use rand::seq::SliceRandom;
@@ -897,11 +937,18 @@ fn optimize(d: &Patterns, name: &str, mut tree: Tree, spr: bool, seed: u64) -> (
                         if local > score + 1e-8 {
                             tree = trial;
                             score = local;
+                            spr_moved = true;
                         }
                     }
                     break;
                 }
             }
+        }
+        if moved || spr_moved {
+            need_model_opt = true;
+        }
+        if !moved && !spr_moved && score - previous < 1e-5 {
+            break;
         }
         if score - previous < 1e-6 {
             break;
@@ -1062,12 +1109,19 @@ fn paired_step(tree: &mut Tree, score: &mut f64, m: &Model, d: &Patterns) -> boo
         })
         .collect();
     ranked.sort_by(|a, b| b.4.total_cmp(&a.4));
-    ranked.truncate(256);
+    let cutoff = *score - 40.0;
+    let keep = ranked
+        .iter()
+        .take(32)
+        .take_while(|x| x.4 >= cutoff)
+        .count()
+        .max(8.min(ranked.len()));
+    ranked.truncate(keep);
     let trials = ranked
         .into_par_iter()
         .map(|(mut t, i, j, boundary, mut s)| {
             let mut p = t.trial_matrices(tree, &base, i, m);
-            for _ in 0..3 {
+            for _ in 0..2 {
                 for e in boundary.into_iter().chain([i, j]) {
                     s = t.optimize_edge(d, m, &mut p, e);
                 }
@@ -1106,7 +1160,14 @@ fn choose(
     mut ranked: Vec<(Tree, usize, f64)>,
 ) -> bool {
     ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
-    ranked.truncate(8);
+    let cutoff = *score - 10.0;
+    let keep = ranked
+        .iter()
+        .take(8)
+        .take_while(|x| x.2 >= cutoff)
+        .count()
+        .max(2.min(ranked.len()));
+    ranked.truncate(keep);
     let refined: Vec<_> = ranked
         .into_par_iter()
         .map(|(mut t, e, _)| {

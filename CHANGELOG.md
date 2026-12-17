@@ -4,6 +4,25 @@ All notable changes to phymlGUI are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [SemVer](https://semver.org/).
 
+## [2.2.0] — Unreleased
+
+### Added
+- **PhyRust 0.18.0** built-in Rust phylogenetic engine (zero external DLL/MPI dependencies, AVX2/FMA acceleration, 3.2×–6.8× core speedup over baseline):
+  - Empirical protein substitution matrices: `LG`, `WAG`, `POISSON`, `LGWAG`, `JTT`, `VT`, `MTREV`, `CPREV`, `Q.PFAM` (all verified against IQ-TREE 2 to `< 1e-4` lnL).
+  - Empirical site-heterogeneous profile mixtures **`+C10`** and **`+C20`** (Quang, Gascuel & Lartillot, 2008) with a high-precision cyclic Jacobi symmetric eigensolver.
+  - **FreeRate** rate heterogeneity (`+R2`, `+R3`, `+R4`) for both DNA and proteins.
+  - Non-reversible 12-parameter DNA model **`UNREST`** (Yang, 1994) with outgroup-free ML rooting across all $2n-3$ candidate edges, rooted Newick export and `.phyrust.roots.tsv` posterior root probabilities.
+  - Partitioned analyses with **edge-proportional partition rates** (`--proportional`).
+  - Modern branch support methods: **`aBayes`**, **`SH-aLRT`**, **TBE** (Transfer Bootstrap Expectation) and classic FBP bootstrap.
+  - Single-pass built-in phylogenetic diagnostics: parsimony `sCF` and likelihood-based **`sCF_L`** (Mo et al., 2023), per-taxon compositional homogeneity **$\chi^2$ test** (`.composition.tsv`), and multi-start **RELL topology tests (`KH`, `SH`, `ELW`)** (`.tests.tsv`).
+- Dedicated auto-hiding GUI diagnostic tabs in `ResultsPanel`: **Site conflicts** (with dynamic `sCF_L / sDF1_L / sDF2_L` columns), **Composition**, **Topology tests**, and **ML Rooting**, plus full English and Russian translations.
+- Reproducible head-to-head multi-engine benchmark suite (`scripts/benchmark_engines.py`).
+
+### Fixed
+- Replaced deprecated `locale.getdefaultlocale()` in `phyml_core/i18n.py`.
+- Enforced UTF-8 PHYLIP/Newick reading and writing for PhyRust on Windows and non-UTF-8 locales.
+- Fixed potential 64-bit integer overflow in quartet product computation in `phyrust/src/signal.rs` and added `--no-signals`.
+
 ## [2.1.0] — 2026-12-13
 
 - Select PhyML, IQ-TREE or RAxML-NG in Settings. IQ-TREE can report SH-aLRT and UFBoot together. The history records the effective bootstrap count.
