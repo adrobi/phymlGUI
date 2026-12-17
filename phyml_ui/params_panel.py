@@ -111,8 +111,14 @@ class ParamsPanel(QWidget):
         layout.addWidget(browse)
         pr_form.addRow(self.pr_row)
         self.pr_row.hide()
-        self.cb_model.currentIndexChanged.connect(
-            lambda: self.pr_row.setVisible(self.cb_model.currentData() == 'PARTITIONED'))
+        self.pr_proportional = QCheckBox(_t('phyrust_proportional'))
+        self.pr_proportional.toggled.connect(self._field_changed)
+        pr_form.addRow(self.pr_proportional)
+        self.pr_proportional.hide()
+        self.pr_scfl = QCheckBox(_t('phyrust_scfl'))
+        self.pr_scfl.toggled.connect(self._field_changed)
+        pr_form.addRow(self.pr_scfl)
+        self.cb_model.currentIndexChanged.connect(self._toggle_phyrust_partition_controls)
         self.pr_box.hide()
         pv.addWidget(self.pr_box)
         gb_evo = QGroupBox(_t("tab_evo"))
@@ -182,6 +188,10 @@ class ParamsPanel(QWidget):
             elif engine.key == 'iqtree':
                 self.cb_support_method.addItem('SH-aLRT (1000)', '-4')
                 self.cb_support_method.addItem('SH-aLRT (1000) + UFBoot', 'both')
+            elif engine.key == 'phyrust':
+                self.cb_support_method.addItem(_t('supp_tbe'), 'tbe')
+                self.cb_support_method.addItem('SH-aLRT (1000)', 'sh-alrt')
+                self.cb_support_method.addItem(_t('supp_abayes'), 'abayes')
             self.cb_support_method.addItem(_t('supp_none'), '0')
             set_combo_by_data(self.cb_support_method, old)
             self._refill_models()
@@ -204,8 +214,10 @@ class ParamsPanel(QWidget):
         if self._engine and self._engine.key == 'phyrust':
             if p['model'] == 'PARTITIONED':
                 p['phyrust_partitions'] = self.pr_file.text().strip()
+                p['phyrust_proportional'] = self.pr_proportional.isChecked()
             p.update(phyrust_search=self.pr_search.currentData(),
-                     phyrust_starts=self.pr_starts.currentData())
+                     phyrust_starts=self.pr_starts.currentData(),
+                     phyrust_scfl=self.pr_scfl.isChecked())
         return p
 
     def set_params(self, params: dict) -> None:
@@ -226,6 +238,10 @@ class ParamsPanel(QWidget):
                     self._edit(key).setText(params[key])
             if 'phyrust_partitions' in params or params.get('model') == 'PARTITIONED':
                 self.pr_file.setText(params.get('phyrust_partitions', ''))
+            if 'phyrust_proportional' in params:
+                self.pr_proportional.setChecked(bool(params['phyrust_proportional']))
+            if 'phyrust_scfl' in params:
+                self.pr_scfl.setChecked(bool(params['phyrust_scfl']))
             for key, combo in [('phyrust_starts', self.pr_starts), ('phyrust_search', self.pr_search)]:
                 if key in params:
                     set_combo_by_data(combo, str(params[key]))
@@ -245,6 +261,11 @@ class ParamsPanel(QWidget):
         self.changed.emit()
 
     # ---------- internals ----------
+
+    def _toggle_phyrust_partition_controls(self):
+        is_part = self.cb_model.currentData() == 'PARTITIONED'
+        self.pr_row.setVisible(is_part)
+        self.pr_proportional.setVisible(is_part)
 
     def _guided_available(self):
         model = self.cb_model.currentData()
@@ -283,7 +304,7 @@ class ParamsPanel(QWidget):
         self._field_changed()
 
     def _toggle_bootstrap_input(self):
-        is_bootstrap = self.cb_support_method.currentData() in ("bootstrap", "both")
+        is_bootstrap = self.cb_support_method.currentData() in ("bootstrap", "both", "tbe")
         self.le_bootstrap_replicates.setEnabled(is_bootstrap)
         self.rx['raxml_metric'].setEnabled(is_bootstrap)
         self.rx['raxml_count'].setEnabled(self.rx['raxml_start'].currentData() != 'auto')

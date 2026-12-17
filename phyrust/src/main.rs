@@ -18,7 +18,7 @@ use tree::Supports;
 #[derive(Parser)]
 #[command(
     version,
-    about = "PhyRust experimental DNA/protein ML search (NJ, multiple starts, NNI and optional SPR)"
+    about = "PhyRust DNA/protein ML search (NJ, NNI/SPR, FreeRate, partitions, fast support, diagnostics)"
 )]
 struct Args {
     /// Aligned FASTA or relaxed PHYLIP
@@ -38,13 +38,22 @@ struct Args {
     threads: usize,
     #[arg(long, default_value_t = 0)]
     bootstrap: usize,
+    /// Branch support method: bootstrap (FBP), tbe, sh-alrt, abayes, or none.
+    #[arg(long, default_value="bootstrap", value_parser=["bootstrap","tbe","sh-alrt","abayes","none"])]
+    support: String,
+    /// Edge-proportional partition rates (one relative rate multiplier per partition).
+    #[arg(long)]
+    proportional: bool,
+    /// Compute likelihood-based site concordance factors (sCF_L) in signals.tsv.
+    #[arg(long)]
+    scfl: bool,
     #[arg(long)]
     nj_only: bool,
     /// Protein SPR: prioritize ambiguous/conflicting edges and stop converged starts early.
     /// Use --starts to set the maximum number of starts.
     #[arg(long)]
     guided: bool,
-    /// Skip writing the quartet site concordance report (.phyrust.signals.tsv).
+    /// Skip writing the quartet site concordance and composition reports.
     #[arg(long)]
     no_signals: bool,
 }
@@ -56,13 +65,12 @@ fn parse_model(value: &str) -> Result<String, String> {
     if matches!(value, "PARTITIONED" | "AUTO-BIC" | "AUTO-AIC" | "AUTO-AICc") {
         return Ok(value.to_string());
     }
-    let base = value.split('+').next().unwrap();
-    if matches!(base, "JC69" | "K80" | "HKY85" | "GTR" | "F81" | "TN93")
-        && matches!(&value[base.len()..], "" | "+I" | "+G4" | "+I+G4")
-    {
-        Ok(value.to_owned())
+    let canon = linked::canonical(value)?;
+    let base = canon.split('+').next().unwrap();
+    if matches!(base, "JC69" | "K80" | "HKY85" | "GTR" | "F81" | "TN93") {
+        Ok(canon)
     } else {
-        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, or JC69, K80, HKY85, F81, TN93 or GTR with optional +I, +G4 or +I+G4, or LGWAG, LG, WAG, POISSON with optional +F, +I, +G4, or PARTITIONED".into())
+        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, PARTITIONED, DNA (JC69, K80, HKY85, F81, TN93, GTR), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam) with optional +F, +I, +G4 or +R2/+R3/+R4".into())
     }
 }
 
@@ -71,6 +79,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let now = Instant::now();
     if args.guided && (!linked::protein(&args.model) || args.search != "SPR" || args.nj_only) {
         return Err("--guided requires explicit protein model and --search SPR".into());
+    }
+    if args.proportional && args.model != "PARTITIONED" {
+        return Err("--proportional requires --model PARTITIONED".into());
+    }
+    if args.support == "tbe" && args.bootstrap == 0 {
+        return Err("--support tbe requires --bootstrap N (N >= 1)".into());
     }
     if !(1..=16).contains(&args.starts)
         || !(1..=1024).contains(&args.threads)
@@ -84,6 +98,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_global()?;
     if args.model == "PARTITIONED"
         || linked::protein(&args.model)
+        || args.model.contains("+R")
+        || args.proportional
+        || args.scfl
+        || args.support != "bootstrap"
         || (args.model.starts_with("AUTO-") && args.datatype.as_deref() == Some("aa"))
     {
         return linked::run(&args, now);
@@ -131,7 +149,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.bootstrap > 0 {
         fs::write(format!("{prefix}.boot"), trees)?
     }
-    let mut stats=format!("model={}\ntaxa={}\nlnL={score:.10}\ntime={:.3} seconds\nfrequencies={:?}\nrates={:?}\nbootstrap={}\n",name,d.n,now.elapsed().as_secs_f64(),m.pi.as_slice(),m.rates,args.bootstrap);
+    let mut stats = format!(
+        "model={}\ntaxa={}\nlnL={score:.10}\ntime={:.3} seconds\nfrequencies={:?}\nrates={:?}\nbootstrap={}\n",
+        name,
+        d.n,
+        now.elapsed().as_secs_f64(),
+        m.pi.as_slice(),
+        m.rates,
+        args.bootstrap
+    );
     stats.push_str(&details);
     if let Some(alpha) = m.alpha {
         stats.push_str(&format!("gamma={alpha}\n"))
@@ -141,6 +167,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !args.no_signals {
         signal::write(&format!("{prefix}.signals.tsv"), &tree, &d, &a.names)?;
+        let failed = linked::write_composition_public(&format!("{prefix}.composition.tsv"), &a, 4)?;
+        stats.push_str(&format!("composition_failed={failed}\n"));
     }
     fs::write(format!("{prefix}.stats"), &stats)?;
     fs::write(

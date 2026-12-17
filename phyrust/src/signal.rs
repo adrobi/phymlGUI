@@ -27,11 +27,28 @@ fn counts(data: &Patterns, ids: [usize; 4]) -> [usize; 3] {
 }
 
 pub fn write(path: &str, tree: &Tree, data: &Patterns, names: &[String]) -> io::Result<()> {
+    write_with_scfl(path, tree, data, names, None)
+}
+
+pub fn write_with_scfl(
+    path: &str,
+    tree: &Tree,
+    data: &Patterns,
+    names: &[String],
+    scfl: Option<&std::collections::BTreeMap<usize, [f64; 3]>>,
+) -> io::Result<()> {
     let mut tsv = BufWriter::new(std::fs::File::create(path)?);
-    writeln!(
-        tsv,
-        "edge\tlength\tsCF\tsDF1\tsDF2\tused\tsampled\tdecisive\tA\tB\tC\tD"
-    )?;
+    if scfl.is_some() {
+        writeln!(
+            tsv,
+            "edge\tlength\tsCF\tsDF1\tsDF2\tsCF_L\tsDF1_L\tsDF2_L\tused\tsampled\tdecisive\tA\tB\tC\tD"
+        )?;
+    } else {
+        writeln!(
+            tsv,
+            "edge\tlength\tsCF\tsDF1\tsDF2\tused\tsampled\tdecisive\tA\tB\tC\tD"
+        )?;
+    }
     let escaped: Vec<_> = names
         .iter()
         .map(|name| name.replace('%', "%25").replace(',', "%2C"))
@@ -55,13 +72,27 @@ pub fn write(path: &str, tree: &Tree, data: &Patterns, names: &[String]) -> io::
             })
             .collect::<Vec<_>>()
             .join("\t");
-        writeln!(
-            tsv,
-            "{}\t{:.10}\t{a}\t{b}\t{c}\t{used}\t{}\t{decisive}\t{labels}",
-            i + 1,
-            e.length,
-            sampled
-        )?;
+        if let Some(map) = scfl {
+            let [la, lb, lc] = map
+                .get(&i)
+                .map(|vals| vals.map(|v| format!("{v:.5}")))
+                .unwrap_or_else(|| ["NA".to_string(), "NA".to_string(), "NA".to_string()]);
+            writeln!(
+                tsv,
+                "{}\t{:.10}\t{a}\t{b}\t{c}\t{la}\t{lb}\t{lc}\t{used}\t{}\t{decisive}\t{labels}",
+                i + 1,
+                e.length,
+                sampled
+            )?;
+        } else {
+            writeln!(
+                tsv,
+                "{}\t{:.10}\t{a}\t{b}\t{c}\t{used}\t{}\t{decisive}\t{labels}",
+                i + 1,
+                e.length,
+                sampled
+            )?;
+        }
         Ok(())
     })?;
     tsv.flush()
@@ -136,6 +167,13 @@ fn visit(
         emit(i, &groups, sums, used, quartets.len(), decisive)?;
     }
     Ok(())
+}
+
+pub(crate) fn sample_quartets_from_groups(
+    groups: &[Vec<usize>],
+    edge_index: usize,
+) -> Vec<[usize; 4]> {
+    sample_quartets(groups, edge_index)
 }
 
 fn sample_quartets(groups: &[Vec<usize>], edge_index: usize) -> Vec<[usize; 4]> {

@@ -7,6 +7,7 @@ pub struct Alignment {
     pub(crate) rows: Vec<Vec<u32>>,
 }
 
+#[derive(Clone)]
 pub struct Patterns {
     pub columns: Vec<(Vec<u32>, usize)>,
     pub n: usize,

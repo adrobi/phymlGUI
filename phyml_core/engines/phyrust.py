@@ -1,4 +1,4 @@
-"""Experimental DNA and protein PhyRust engine."""
+"""DNA and protein PhyRust engine."""
 import csv
 import math
 import os
@@ -8,6 +8,10 @@ from ..launchers import Native
 from ..utils import exe_name
 from .base import Engine, EngineOutputs, Issue, param_text, positive_int
 
+_RATE_SUFFIXES = ('', '+G4', '+I', '+I+G4', '+R2', '+R3', '+R4')
+_AA_BASES = ('LG', 'WAG', 'POISSON', 'LGWAG', 'JTT', 'VT', 'MTREV', 'CPREV', 'Q.PFAM')
+_NT_BASES = ('JC69', 'K80', 'HKY85', 'GTR', 'F81', 'TN93')
+
 
 class PhyRust(Engine):
     key = 'phyrust'
@@ -16,13 +20,13 @@ class PhyRust(Engine):
 
     def models(self, datatype):
         if datatype == 'aa':
-            return [base + freq + suffix for base in ('LG', 'WAG', 'POISSON', 'LGWAG')
-                    for freq in ('', '+F') for suffix in ('', '+G4', '+I', '+I+G4')
+            return [base + freq + suffix for base in _AA_BASES
+                    for freq in ('', '+F') for suffix in _RATE_SUFFIXES
                     ] + ['AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
         if datatype != 'nt':
             return []
-        return [base + suffix for base in ('JC69', 'K80', 'HKY85', 'GTR', 'F81', 'TN93')
-                for suffix in ('', '+G4', '+I', '+I+G4')] + ['AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
+        return [base + suffix for base in _NT_BASES
+                for suffix in _RATE_SUFFIXES] + ['AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
 
     def executable(self, params, paths):
         return paths.find_tool(params.get('phyrust_path', ''), (exe_name('phyrust'),))
@@ -39,14 +43,14 @@ class PhyRust(Engine):
         if model == 'PARTITIONED' and not os.path.isfile(param_text(params, 'phyrust_partitions')):
             issues.append(Issue('error', 'phyrust_missing_parts'))
         method = param_text(params, 'support_method', '0')
-        if method not in ('bootstrap', '0'):
+        if method not in ('bootstrap', 'tbe', 'sh-alrt', 'abayes', '0'):
             issues.append(Issue('error', 'invalid_support'))
         search = param_text(params, 'phyrust_search', 'NNI')
         guided_ok = datatype == 'aa' and not model.startswith('AUTO-') and model != 'PARTITIONED'
         if search not in ('NNI', 'SPR') and not (search == 'GUIDED' and guided_ok):
             issues.append(Issue('error', 'invalid_option', ('phyrust_search',)))
         fields = [('mpi_np', '1', 1024), ('phyrust_starts', '1', 16)]
-        if method == 'bootstrap':
+        if method in ('bootstrap', 'tbe'):
             fields.append(('bootstrap_replicates', '100', 100000))
         for key, default, limit in fields:
             value = param_text(params, key, default)
@@ -73,8 +77,18 @@ class PhyRust(Engine):
         if params.get('model') == 'PARTITIONED':
             cmd.extend(['--partitions',
                         os.path.abspath(param_text(params, 'phyrust_partitions'))])
-        if param_text(params, 'support_method') == 'bootstrap':
+            if params.get('phyrust_proportional'):
+                cmd.append('--proportional')
+        if params.get('phyrust_scfl'):
+            cmd.append('--scfl')
+        method = param_text(params, 'support_method', '0')
+        if method == 'bootstrap':
             cmd.extend(['--bootstrap', param_text(params, 'bootstrap_replicates', '100')])
+        elif method == 'tbe':
+            cmd.extend(['--support', 'tbe',
+                        '--bootstrap', param_text(params, 'bootstrap_replicates', '100')])
+        elif method in ('sh-alrt', 'abayes'):
+            cmd.extend(['--support', method])
         return cmd
 
     def outputs(self, phylip):
@@ -120,17 +134,36 @@ class PhyRust(Engine):
         if rows:
             stats['models'] = rows
 
-        # Older binaries do not write a concordance report.
+        # Older binaries or --no-signals runs do not write a concordance report.
         try:
             with open(outputs.log, encoding='utf8', newline='') as stream:
                 signals = []
                 for row in csv.DictReader(stream, delimiter='\t', quoting=csv.QUOTE_NONE):
                     for key in ('edge', 'used', 'sampled', 'decisive'):
                         row[key] = int(row[key])
-                    for key in ('sCF', 'sDF1', 'sDF2'):
-                        row[key] = '—' if row[key] == 'NA' else float(row[key])
+                    for key in ('sCF', 'sDF1', 'sDF2', 'sCF_L', 'sDF1_L', 'sDF2_L'):
+                        if key in row:
+                            row[key] = '—' if row[key] == 'NA' else float(row[key])
                     signals.append(row)
                 stats['signals'] = signals
         except (OSError, ValueError, KeyError, TypeError, csv.Error):
             pass
+
+        prefix = outputs.stats[:-len('stats')] if outputs.stats.endswith('stats') else ''
+        if prefix:
+            for suffix, stat_key, floats in (
+                ('composition.tsv', 'composition', ('chi2', 'p_value')),
+                ('tests.tsv', 'topology_tests', ('lnL', 'deltaL', 'p_KH', 'p_SH', 'c_ELW')),
+            ):
+                try:
+                    with open(prefix + suffix, encoding='utf8', newline='') as stream:
+                        parsed_rows = []
+                        for row in csv.DictReader(stream, delimiter='\t', quoting=csv.QUOTE_NONE):
+                            for key in floats:
+                                row[key] = float(row[key])
+                            parsed_rows.append(row)
+                        if parsed_rows:
+                            stats[stat_key] = parsed_rows
+                except (OSError, ValueError, KeyError, TypeError, csv.Error):
+                    pass
         return stats

@@ -439,6 +439,47 @@ impl Tree {
             render(self, self.n, usize::MAX, names, support, reps)
         )
     }
+    pub fn newick_labeled(
+        &self,
+        names: &[String],
+        labels: &BTreeMap<Vec<usize>, String>,
+    ) -> String {
+        fn render(
+            t: &Tree,
+            u: usize,
+            parent: usize,
+            names: &[String],
+            labels: &BTreeMap<Vec<usize>, String>,
+        ) -> String {
+            if u < t.n {
+                let s = &names[u];
+                return if s.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c)) {
+                    s.clone()
+                } else {
+                    format!("'{}'", s.replace('\'', "''"))
+                };
+            }
+            let parts = t
+                .children(u, parent)
+                .map(|(v, i)| {
+                    format!(
+                        "{}:{:.10}",
+                        render(t, v, u, names, labels),
+                        t.edges[i].length
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut node = format!("({parts})");
+            if parent != usize::MAX {
+                if let Some(label) = labels.get(&t.split(u, parent)) {
+                    node.push_str(label);
+                }
+            }
+            node
+        }
+        format!("{};", render(self, self.n, usize::MAX, names, labels))
+    }
 }
 
 impl Tree {

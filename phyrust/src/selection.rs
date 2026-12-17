@@ -3,6 +3,7 @@ use crate::{
     ml::{search, Model},
     tree::Tree,
 };
+use rayon::prelude::*;
 use std::fmt::Write;
 
 pub struct Criteria {
@@ -65,11 +66,27 @@ pub fn fit(d: &Patterns, request: &str, starts: usize, spr: bool) -> Result<Fit,
     } else {
         vec![request.to_owned()]
     };
+    let evaluated: Vec<_> = if names.len() > 1 && rayon::current_num_threads() > 1 {
+        names
+            .into_par_iter()
+            .map(|name| {
+                let res = search(d, &name, starts, spr);
+                (name, res)
+            })
+            .collect()
+    } else {
+        names
+            .into_iter()
+            .map(|name| {
+                let res = search(d, &name, starts, spr);
+                (name, res)
+            })
+            .collect()
+    };
     let mut best = None;
     let mut min = f64::INFINITY;
     let mut rows = String::new();
-    for name in names {
-        let (tree, model, score, scores) = search(d, &name, starts, spr);
+    for (name, (tree, model, score, scores)) in evaluated {
         if !score.is_finite() {
             return Err(format!("invalid likelihood for {name}"));
         }

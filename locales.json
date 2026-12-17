@@ -292,7 +292,14 @@
         "sum_col_dBIC": "ΔBIC",
         "sum_col_wBIC": "wBIC",
         "sum_col_project": "Project",
-        "scale_tip": "Input support scale. For dual labels choose UFBoot or SH-aLRT."
+        "scale_tip": "Input support scale. For dual labels choose UFBoot or SH-aLRT.",
+        "supp_tbe": "Bootstrap (TBE)",
+        "supp_abayes": "aBayes (approximate Bayes)",
+        "phyrust_scfl": "Compute likelihood concordance (sCF_L)",
+        "phyrust_proportional": "Proportional partition rates",
+        "phyrust_freerate": "FreeRate (weight:rate)",
+        "phyrust_comp_failed": "Composition test failed taxa",
+        "phyrust_part_rate": "Partition rate multiplier"
     },
     "ru": {
         "tree_result": "Результат PhyML: {}",
@@ -587,6 +594,13 @@
         "sum_col_dBIC": "ΔBIC",
         "sum_col_wBIC": "wBIC",
         "sum_col_project": "Проект",
-        "scale_tip": "Шкала исходных поддержек. Для двойных меток выберите UFBoot или SH-aLRT."
+        "scale_tip": "Шкала исходных поддержек. Для двойных меток выберите UFBoot или SH-aLRT.",
+        "supp_tbe": "Бутстреп (TBE)",
+        "supp_abayes": "aBayes (приближённый Байес)",
+        "phyrust_scfl": "Считать правдоподобностный sCF_L",
+        "phyrust_proportional": "Пропорциональные скорости разделов",
+        "phyrust_freerate": "FreeRate (вес:скорость)",
+        "phyrust_comp_failed": "Таксонов с нарушением состава (p<0.05)",
+        "phyrust_part_rate": "Множитель скорости раздела"
     }
 }

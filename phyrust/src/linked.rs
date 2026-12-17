@@ -13,14 +13,22 @@ use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, HashSet},
     fmt::Write,
-    fs,
+    fs, io,
     time::Instant,
 };
 
-const AA: [&str; 3] = ["LG", "WAG", "POISSON"];
+mod diagnostics;
+mod guided;
+mod matrices;
+mod support;
+
+pub fn write_composition_public(path: &str, a: &Alignment, states: usize) -> io::Result<usize> {
+    diagnostics::write_composition(path, a, states)
+}
+
 const DNA: [&str; 6] = ["JC69", "K80", "F81", "HKY85", "TN93", "GTR"];
 fn candidates(aa: bool) -> Vec<String> {
-    let bases: &[&str] = if aa { &AA } else { &DNA };
+    let bases: &[&str] = if aa { &matrices::AA_AUTO } else { &DNA };
     let freqs: &[&str] = if aa { &["", "+F"] } else { &[""] };
     bases
         .iter()
@@ -32,30 +40,62 @@ fn candidates(aa: bool) -> Vec<String> {
         .collect()
 }
 pub fn protein(name: &str) -> bool {
-    name.split('+').next() == Some("LGWAG") || AA.contains(&name.split('+').next().unwrap())
+    let base = name.split('+').next().unwrap_or("");
+    matrices::is_protein_base(base)
 }
 
-// Accept modifiers in any order, but never silently ignore a duplicate.
+fn freerate_count(model: &str) -> Option<usize> {
+    for part in model.split('+').skip(1) {
+        if let Some(rest) = part.strip_prefix('R') {
+            if let Ok(k) = rest.parse::<usize>() {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
+// Accept modifiers in any order, but never silently ignore a duplicate or conflict.
 pub fn canonical(name: &str) -> Result<String, String> {
     let mut fields = name.split('+');
-    let base = fields.next().unwrap();
+    let raw_base = fields.next().unwrap();
+    let base = matrices::normalize_base(raw_base);
     let mut seen = HashSet::new();
-    for modifier in fields {
-        if !matches!(modifier, "F" | "I" | "G4") || !seen.insert(modifier) {
+    let mut r_mod: Option<&str> = None;
+    for raw_mod in fields {
+        let modifier = match raw_mod.to_ascii_uppercase().as_str() {
+            "F" => "F",
+            "I" => "I",
+            "G4" => "G4",
+            "R2" => "R2",
+            "R3" => "R3",
+            "R4" => "R4",
+            _ => return Err(format!("invalid modifier in {name}")),
+        };
+        if !seen.insert(modifier) {
             return Err(format!("invalid modifier in {name}"));
         }
+        if modifier.starts_with('R') {
+            if r_mod.is_some() {
+                return Err(format!("conflicting FreeRate modifiers in {name}"));
+            }
+            r_mod = Some(modifier);
+        }
     }
-    let mut model = if DNA.contains(&base) && seen.remove("F") {
-        match base {
+    if r_mod.is_some() && seen.contains("G4") {
+        return Err(format!("cannot combine +G4 and +R in {name}"));
+    }
+    let mut model = if DNA.contains(&base.as_str()) && seen.remove("F") {
+        match base.as_str() {
             "JC69" => "F81",
             "K80" => "HKY85",
-            _ => base,
+            other => other,
         }
+        .to_string()
     } else {
         base
-    }
-    .to_string();
-    for modifier in ["F", "I", "G4"] {
+    };
+    for modifier in ["F", "I", "G4", "R2", "R3", "R4"] {
         if seen.contains(modifier) {
             model.push('+');
             model.push_str(modifier);
@@ -76,9 +116,11 @@ fn parameters(model: &str) -> usize {
         "GTR" => 8,
         _ => 0,
     };
+    let fr = freerate_count(model).map(|k| 2 * k - 2).unwrap_or(0);
     n + 19 * usize::from(model.contains("+F"))
         + usize::from(model.contains("+I"))
         + usize::from(model.contains("+G4"))
+        + fr
 }
 
 #[derive(Clone)]
@@ -105,7 +147,8 @@ fn parse(text: &str, n: usize) -> Result<Vec<Part>, String> {
             model = "AUTO-AICc".into();
         }
         let name = name.trim();
-        if !protein(&model) && !automatic(&model) && !candidates(false).contains(&model) {
+        let base = model.split('+').next().unwrap();
+        if !protein(&model) && !automatic(&model) && !DNA.contains(&base) {
             return Err(format!("unsupported partition model {model}"));
         }
         if name.is_empty()
@@ -155,6 +198,7 @@ fn parse(text: &str, n: usize) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
+#[derive(Clone)]
 struct Kernel {
     root: VecD,
     basis: Mat<f64>,
@@ -244,6 +288,7 @@ impl Kernel {
         p
     }
 }
+#[derive(Clone)]
 struct Block {
     concurrent_starts: usize,
     data: Patterns,
@@ -254,8 +299,38 @@ struct Block {
     rates: Vec<f64>,
     groups: Vec<Vec<usize>>,
     alpha: Option<f64>,
+    freerate: Option<Vec<(f64, f64)>>,
     pinv: Option<f64>,
+    part_rate: f64,
     invariant: Vec<f64>,
+}
+fn init_freerate(k: usize) -> Vec<(f64, f64)> {
+    let raw: Vec<f64> = match k {
+        2 => vec![0.2, 1.8],
+        3 => vec![0.15, 0.85, 2.0],
+        4 => crate::ml::gamma_means(1.0).to_vec(),
+        _ => (0..k).map(|i| 0.2 + i as f64).collect(),
+    };
+    let w = 1.0 / k as f64;
+    let mut cats: Vec<(f64, f64)> = raw.into_iter().map(|r| (r, w)).collect();
+    normalize_freerate(&mut cats);
+    cats
+}
+fn normalize_freerate(cats: &mut [(f64, f64)]) {
+    for (r, w) in cats.iter_mut() {
+        *r = r.clamp(1e-4, 100.0);
+        *w = w.clamp(1e-4, 1.0);
+    }
+    let wsum: f64 = cats.iter().map(|&(_, w)| w).sum();
+    for (_, w) in cats.iter_mut() {
+        *w /= wsum;
+    }
+    let mean: f64 = cats.iter().map(|&(r, w)| r * w).sum();
+    if mean > 0.0 {
+        for (r, _) in cats.iter_mut() {
+            *r /= mean;
+        }
+    }
 }
 impl Block {
     fn new(model: &str, data: Patterns) -> Self {
@@ -278,25 +353,15 @@ impl Block {
             lg.second = Some(wag.kernel);
             return lg;
         }
-        let (mut pi, rates) = match name {
-            "LG" | "WAG" => {
-                let text = if name == "LG" {
-                    include_str!("../matrices/lg.dat")
-                } else {
-                    include_str!("../matrices/wag.dat")
-                };
-                let mut r: Vec<f64> = text
-                    .split_whitespace()
-                    .map(|x| x.parse().unwrap())
-                    .collect();
-                let pi = r.split_off(190);
-                (pi, r)
-            }
-            "POISSON" => (vec![0.05; 20], vec![1.; 190]),
-            _ => (
+        let (mut pi, rates) = if let Some((pi, r)) = matrices::load_table(name) {
+            (pi, r)
+        } else if name == "POISSON" {
+            (vec![0.05; 20], vec![1.; 190])
+        } else {
+            (
                 crate::ml::Model::new(model, &data).pi.as_slice().to_vec(),
                 vec![1.; 6],
-            ),
+            )
         };
         // Lower triangle: AC, AG, CG, AT, CT, GT.
         let groups = match name {
@@ -352,7 +417,9 @@ impl Block {
             groups,
             invariant,
             alpha: model.contains("+G4").then_some(1.),
+            freerate: freerate_count(model).map(init_freerate),
             pinv: model.contains("+I").then_some(0.1),
+            part_rate: 1.0,
         }
     }
 }
@@ -421,6 +488,7 @@ struct Component {
 struct Terms {
     classes: Vec<Component>,
     offset: f64,
+    site_offsets: Vec<f64>,
     constant: Vec<f64>,
 }
 // A cache lives only for one immutable set of substitution parameters.
@@ -440,7 +508,7 @@ type BlockCache = Vec<ClassCache>;
 // Every retained profile owns a disjoint downward path of stride
 // internal nodes. The worst-case retained count is floor((n-2)/stride).
 fn stride(b: &Block) -> usize {
-    if b.data.n < 256 || b.pi.len() != 20 || b.alpha.is_none() {
+    if b.data.n < 256 || b.pi.len() != 20 || (b.alpha.is_none() && b.freerate.is_none()) {
         return 1;
     }
     let dense = (b.data.n - 2) as u128 * b.data.columns.len() as u128 * 21 * 4 * 8;
@@ -883,7 +951,40 @@ impl Pruning<'_> {
 }
 impl Block {
     fn categories(&self) -> usize {
-        (if self.alpha.is_some() { 4 } else { 1 }) * (1 + usize::from(self.second.is_some()))
+        let base = if let Some(fr) = &self.freerate {
+            fr.len()
+        } else if self.alpha.is_some() {
+            4
+        } else {
+            1
+        };
+        base * (1 + usize::from(self.second.is_some()))
+    }
+    /// Variable rate classes as `(is_second_kernel, effective_rate, weight)`.
+    fn rate_classes(&self) -> Vec<(bool, f64, f64)> {
+        let pinv = self.pinv.unwrap_or(0.);
+        let var = 1. - pinv;
+        let base: Vec<(f64, f64)> = if let Some(fr) = &self.freerate {
+            fr.iter().map(|&(r, w)| (r / var, w * var)).collect()
+        } else if let Some(a) = self.alpha {
+            let means = crate::ml::gamma_means(a);
+            let w = var / 4.;
+            means.into_iter().map(|r| (r / var, w)).collect()
+        } else {
+            vec![(1. / var, var)]
+        };
+        if self.second.is_some() {
+            let mut out = Vec::with_capacity(base.len() * 2);
+            for &(r, w) in &base {
+                out.push((false, r, w * 0.5));
+            }
+            for &(r, w) in &base {
+                out.push((true, r, w * 0.5));
+            }
+            out
+        } else {
+            base.into_iter().map(|(r, w)| (false, r, w)).collect()
+        }
     }
     fn matrix(&self, second: bool) -> &Kernel {
         if second {
@@ -904,21 +1005,13 @@ impl Block {
         cache: &mut [ClassCache],
     ) -> Terms {
         let [a, b] = t.edges[e].ends;
-        let mut rates = self
-            .alpha
-            .map(|a| crate::ml::gamma_means(a).to_vec())
-            .unwrap_or_else(|| vec![1.]);
-        let per_kernel = rates.len();
-        if self.second.is_some() {
-            rates.extend_from_within(..);
-        }
+        let rate_spec = self.rate_classes();
         let pinv = self.pinv.unwrap_or(0.);
-        let weight = ((1. - pinv) / rates.len() as f64).ln();
         let mut constant: Vec<_> = self.invariant.iter().map(|p| (pinv * p).ln()).collect();
         let mut scratch;
         let slots = if cache.is_empty() {
             scratch = std::array::from_fn::<_, 8, _>(|_| ClassCache::new());
-            &mut scratch[..rates.len()]
+            &mut scratch[..rate_spec.len()]
         } else {
             cache
         };
@@ -937,11 +1030,11 @@ impl Block {
             planner.plan(a, b, &slots[0], &mut changes);
             planner.plan(b, a, &slots[0], &mut changes);
         }
-        let compute = |(index, (r, entries)): (usize, (f64, &mut ClassCache))| {
-            let second = index >= per_kernel;
+        let part_rate = self.part_rate;
+        let compute = |((second, r, w), entries): ((bool, f64, f64), &mut ClassCache)| {
             let kernel = self.matrix(second);
-            let rate = r / (1. - pinv);
-            let mut scale = vec![weight; constant.len()];
+            let rate = r * part_rate;
+            let mut scale = vec![w.ln(); constant.len()];
             if shared {
                 let pruning = Pruning {
                     block: self,
@@ -1105,40 +1198,53 @@ impl Block {
         };
         // One independent cache per category. Indexed collection preserves
         // the order of the later floating-point reduction.
-        let mut classes: Vec<_> = if rates.len() > 1
+        let mut classes: Vec<_> = if rate_spec.len() > 1
             && (constant.len() >= 256 || (t.n >= 256 && constant.len() >= 96))
             && self.kernel.root.len() == 20
             && rayon::current_num_threads() > 1
         {
-            rates
+            rate_spec
                 .into_par_iter()
                 .zip(slots.par_iter_mut())
-                .enumerate()
                 .map(compute)
                 .collect()
         } else {
-            rates
+            rate_spec
                 .into_iter()
                 .zip(slots.iter_mut())
-                .enumerate()
                 .map(compute)
                 .collect()
         };
         // Scale each site separately before combining rate categories.
         let mut offset = 0.;
+        let mut site_offsets = Vec::with_capacity(constant.len());
         for (j, (value, (_, w))) in constant.iter_mut().zip(&self.data.columns).enumerate() {
             let mx = classes.iter().fold(*value, |x, c| x.max(c.scale[j]));
             *value = (*value - mx).exp();
             for c in &mut classes {
                 c.scale[j] = (c.scale[j] - mx).exp();
             }
+            site_offsets.push(mx);
             offset += mx * (*w as f64);
         }
         Terms {
             classes,
             offset,
+            site_offsets,
             constant,
         }
+    }
+    fn site_log_likes(&self, terms: &Terms, x: f64) -> Vec<f64> {
+        let mut probs = terms.constant.clone();
+        for c in &terms.classes {
+            let exp = self.matrix(c.second).lambda.map(|v| (v * x * c.rate).exp());
+            add_class(&c.coeff, &exp, &c.scale, &mut probs);
+        }
+        probs
+            .into_iter()
+            .zip(&terms.site_offsets)
+            .map(|(p, &mx)| p.ln() + mx)
+            .collect()
     }
     fn eval(&self, terms: &Terms, x: f64) -> f64 {
         EVAL_SCRATCH.with(|cell| {
@@ -1244,21 +1350,14 @@ impl Block {
         let [a, b] = t.edges[0].ends;
         let length = t.edges[0].length;
         let links = adjacency(t);
-        let mut rates = self
-            .alpha
-            .map(|a| crate::ml::gamma_means(a).to_vec())
-            .unwrap_or_else(|| vec![1.]);
-        let per_kernel = rates.len();
-        if self.second.is_some() {
-            rates.extend_from_within(..);
-        }
+        let rate_spec = self.rate_classes();
         let pinv = self.pinv.unwrap_or(0.);
-        let weight = ((1. - pinv) / rates.len() as f64).ln();
+        let part_rate = self.part_rate;
         let m = self.data.columns.len();
-        let compute = |(index, r): (usize, f64)| {
-            let kernel = self.matrix(index >= per_kernel);
-            let rate = r / (1. - pinv);
-            let mut scale = vec![weight; m];
+        let compute = |(second, r, w): (bool, f64, f64)| {
+            let kernel = self.matrix(second);
+            let rate = r * part_rate;
+            let mut scale = vec![w.ln(); m];
             let mut pruning = Pruning {
                 block: self,
                 kernel,
@@ -1284,10 +1383,10 @@ impl Block {
             logs
         };
         let class_logs: Vec<Vec<f64>> =
-            if rates.len() > 1 && (m >= 64 || t.n >= 64) && rayon::current_num_threads() > 1 {
-                rates.into_par_iter().enumerate().map(compute).collect()
+            if rate_spec.len() > 1 && (m >= 64 || t.n >= 64) && rayon::current_num_threads() > 1 {
+                rate_spec.into_par_iter().map(compute).collect()
             } else {
-                rates.into_iter().enumerate().map(compute).collect()
+                rate_spec.into_iter().map(compute).collect()
             };
         let mut total = 0.;
         for (j, (_, w)) in self.data.columns.iter().enumerate() {
@@ -1331,6 +1430,36 @@ impl Block {
                 self.score(t)
             });
             self.alpha = Some(best);
+        }
+        if let Some(mut cats) = self.freerate.clone() {
+            let k = cats.len();
+            // Coordinate ascent over relative category rates and weights with renormalization.
+            for idx in 0..k {
+                let base_r = cats[idx].0.max(1e-3);
+                let best_r = maximize(base_r, 1e-3, 50.0, |v| {
+                    let mut trial = cats.clone();
+                    trial[idx].0 = v;
+                    normalize_freerate(&mut trial);
+                    self.freerate = Some(trial);
+                    self.score(t)
+                });
+                cats[idx].0 = best_r;
+                normalize_freerate(&mut cats);
+            }
+            for idx in 0..k {
+                let base_w = cats[idx].1.max(1e-3);
+                let best_w = maximize(base_w, 1e-3, 0.99, |v| {
+                    let mut trial = cats.clone();
+                    trial[idx].1 = v;
+                    normalize_freerate(&mut trial);
+                    self.freerate = Some(trial);
+                    self.score(t)
+                });
+                cats[idx].1 = best_w;
+                normalize_freerate(&mut cats);
+            }
+            cats.sort_by(|a, b| a.0.total_cmp(&b.0));
+            self.freerate = Some(cats);
         }
         if let Some(p) = self.pinv {
             let mut score = |v| {
@@ -1480,42 +1609,33 @@ fn refresh_node(
         if block_cache.is_empty() {
             continue;
         }
-        let mut rates = b
-            .alpha
-            .map(|a| crate::ml::gamma_means(a).to_vec())
-            .unwrap_or_else(|| vec![1.]);
-        let per_kernel = rates.len();
-        if b.second.is_some() {
-            rates.extend_from_within(..);
-        }
-        let pinv = b.pinv.unwrap_or(0.);
-        let update = |(index, (r, entries)): (usize, (f64, &mut ClassCache))| {
-            let kernel = b.matrix(index >= per_kernel);
+        let rate_spec = b.rate_classes();
+        let part_rate = b.part_rate;
+        let update = |((second, r, _), entries): ((bool, f64, f64), &mut ClassCache)| {
+            let kernel = b.matrix(second);
             let pruning = Pruning {
                 block: b,
                 kernel,
                 tree: t,
                 links,
-                rate: r / (1. - pinv),
+                rate: r * part_rate,
                 scale: &mut [],
             };
             pruning.rebuild(u, kids, entries);
         };
-        if rates.len() > 1
+        if rate_spec.len() > 1
             && (b.data.columns.len() >= 256 || (t.n >= 256 && b.data.columns.len() >= 96))
             && b.kernel.root.len() == 20
             && rayon::current_num_threads() > 1
         {
-            rates
+            rate_spec
                 .into_par_iter()
                 .zip(block_cache.par_iter_mut())
-                .enumerate()
                 .for_each(update);
         } else {
-            rates
+            rate_spec
                 .into_iter()
                 .zip(block_cache.iter_mut())
-                .enumerate()
                 .for_each(update);
         }
     }
@@ -2105,14 +2225,48 @@ fn start_width(count: usize, threads: usize, bytes: u128) -> usize {
     count.min(threads).min(4).min(budget)
 }
 
-mod guided;
+fn optimize_part_rates(t: &mut Tree, blocks: &mut [Block]) {
+    if blocks.len() <= 1 {
+        return;
+    }
+    let lengths: Vec<f64> = blocks
+        .iter()
+        .map(|b| b.data.columns.iter().map(|(_, w)| *w as f64).sum())
+        .collect();
+    let total_len: f64 = lengths.iter().sum();
+    for b in blocks.iter_mut() {
+        let cur = b.part_rate;
+        let best = maximize(cur, 0.05, 20.0, |r| {
+            b.part_rate = r;
+            b.score(t)
+        });
+        b.part_rate = best;
+    }
+    let mean = blocks
+        .iter()
+        .zip(&lengths)
+        .map(|(b, &l)| b.part_rate * l)
+        .sum::<f64>()
+        / total_len;
+    if mean > 0.0 && mean.is_finite() {
+        for b in blocks.iter_mut() {
+            b.part_rate /= mean;
+        }
+        for e in &mut t.edges {
+            e.length = (e.length * mean).clamp(1e-7, 10.0);
+        }
+    }
+}
+
 fn search(
     a: &Alignment,
     parts: &[Part],
     args: &Args,
     rep: u64,
 ) -> Result<(Tree, Vec<Block>, Vec<f64>), String> {
-    search_record(a, parts, args, rep, &mut guided::Ensemble::default())
+    let mut ensemble = guided::Ensemble::default();
+    let mut finalists = Vec::new();
+    search_record(a, parts, args, rep, &mut ensemble, &mut finalists)
 }
 
 fn search_record(
@@ -2121,6 +2275,7 @@ fn search_record(
     args: &Args,
     rep: u64,
     ensemble: &mut guided::Ensemble,
+    finalists: &mut Vec<(Tree, Vec<Block>, f64)>,
 ) -> Result<(Tree, Vec<Block>, Vec<f64>), String> {
     let input = blocks(a, parts, rep);
     let joined = Patterns {
@@ -2159,6 +2314,9 @@ fn search_record(
             let old = score;
             for x in &mut b {
                 x.update(&t);
+            }
+            if args.proportional && b.len() > 1 {
+                optimize_part_rates(&mut t, &mut b);
             }
             score = sweep(&mut t, &b);
             if let Some(other) = nni(&t, &b, &mut score) {
@@ -2219,6 +2377,7 @@ fn search_record(
     let mut best = None;
     let mut scores = Vec::with_capacity(starts.len());
     let mut high = f64::NEG_INFINITY;
+    let mut finalist_keys: Vec<Vec<usize>> = Vec::new();
     let mut jobs = starts.into_iter().enumerate();
     while jobs.len() > 0 {
         let batch: Vec<_> = jobs.by_ref().take(width).collect();
@@ -2234,6 +2393,17 @@ fn search_record(
             if args.guided {
                 ensemble.record(&t, score, high);
             }
+            if rep == 0 && args.starts > 1 {
+                let key = topology_key(&t);
+                if let Some(pos) = finalist_keys.iter().position(|k| k == &key) {
+                    if score > finalists[pos].2 {
+                        finalists[pos] = (t.clone(), b.clone(), score);
+                    }
+                } else {
+                    finalist_keys.push(key);
+                    finalists.push((t.clone(), b.clone(), score));
+                }
+            }
             scores.push(score);
             if score > high {
                 best = Some((t, b));
@@ -2244,12 +2414,19 @@ fn search_record(
             break;
         }
     }
+    finalists.sort_by(|x, y| y.2.total_cmp(&x.2));
     let (t, b) = best.ok_or("no starting tree")?;
     Ok((t, b, scores))
 }
 
-fn parameter_count(taxa: usize, parts: &[Part]) -> usize {
-    2 * taxa - 3 + parts.iter().map(|p| parameters(&p.model)).sum::<usize>()
+fn parameter_count(taxa: usize, parts: &[Part], proportional: bool) -> usize {
+    2 * taxa - 3
+        + parts.iter().map(|p| parameters(&p.model)).sum::<usize>()
+        + if proportional && parts.len() > 1 {
+            parts.len() - 1
+        } else {
+            0
+        }
 }
 
 type SearchFit = (Tree, Vec<Block>, Vec<f64>);
@@ -2331,7 +2508,7 @@ fn select(
                 let value = cache[&names];
                 let fit = computed[idx].take();
                 let c = Criteria::from_count(
-                    parameter_count(a.names.len(), &trial),
+                    parameter_count(a.names.len(), &trial, args.proportional),
                     a.rows[0].len(),
                     value,
                 );
@@ -2403,8 +2580,10 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
                     == "aa"
             }
         }
+    } else if args.model.starts_with("AUTO-") {
+        args.datatype.as_deref() == Some("aa")
     } else {
-        true
+        protein(&args.model)
     };
     let alphabet = if aa { "aa" } else { "nt" };
     if args.datatype.as_deref().is_some_and(|x| x != alphabet) {
@@ -2433,13 +2612,16 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     let partitioned = args.model == "PARTITIONED";
     let (report, reused) = select(&a, &mut parts, aa, args)?;
     let mut ensemble = guided::Ensemble::default();
+    let mut finalists = Vec::new();
     let (tree, b, scores) = match reused {
-        Some(fit) if !args.guided => fit,
-        _ => search_record(&a, &parts, args, 0, &mut ensemble)?,
+        Some(fit) if !args.guided && args.starts == 1 => fit,
+        _ => search_record(&a, &parts, args, 0, &mut ensemble, &mut finalists)?,
     };
-    let mut support = Supports::new();
+    let mut support_counts = Supports::new();
+    let mut boot_trees = Vec::new();
     let mut trees = String::new();
-    if args.bootstrap > 0 {
+    let need_boot = args.bootstrap > 0 && matches!(args.support.as_str(), "bootstrap" | "tbe");
+    if need_boot {
         let boot_width = outer_width(args.bootstrap, cache_bytes(&b));
         let mut reps = 1..(args.bootstrap + 1);
         while !reps.is_empty() {
@@ -2449,7 +2631,7 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
                     .into_iter()
                     .map(|r| {
                         let (t, _, _) = search(&a, &parts, args, r as u64)?;
-                        Ok((t.newick(&a.names, &Supports::new(), 0), t.splits()))
+                        Ok((t.newick(&a.names, &Supports::new(), 0), t))
                     })
                     .collect()
             } else {
@@ -2457,28 +2639,66 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
                     .into_par_iter()
                     .map(|r| {
                         let (t, _, _) = search(&a, &parts, args, r as u64)?;
-                        Ok((t.newick(&a.names, &Supports::new(), 0), t.splits()))
+                        Ok((t.newick(&a.names, &Supports::new(), 0), t))
                     })
                     .collect()
             };
             for item in done {
-                let (nwk, splits) = item?;
+                let (nwk, t) = item?;
                 writeln!(trees, "{nwk}")?;
-                for s in splits {
-                    *support.entry(s).or_default() += 1;
+                if args.support == "tbe" {
+                    boot_trees.push(t);
+                } else {
+                    for s in t.splits() {
+                        *support_counts.entry(s).or_default() += 1;
+                    }
                 }
             }
         }
     }
+    let tree_newick = match args.support.as_str() {
+        "tbe" => {
+            let labels: BTreeMap<_, _> = support::tbe(&tree, &boot_trees)
+                .into_iter()
+                .map(|(s, v)| (s, format!("{v:.2}")))
+                .collect();
+            tree.newick_labeled(&a.names, &labels)
+        }
+        "abayes" => {
+            let labels: BTreeMap<_, _> = support::abayes(&tree, &b)
+                .into_iter()
+                .map(|(s, v)| (s, format!("{v:.3}")))
+                .collect();
+            tree.newick_labeled(&a.names, &labels)
+        }
+        "sh-alrt" => {
+            let labels: BTreeMap<_, _> = support::sh_alrt(&tree, &b, 1000)
+                .into_iter()
+                .map(|(s, v)| (s, format!("{v:.1}")))
+                .collect();
+            tree.newick_labeled(&a.names, &labels)
+        }
+        "none" => tree.newick(&a.names, &Supports::new(), 0),
+        _ => tree.newick(&a.names, &support_counts, args.bootstrap),
+    };
     let total: f64 = b.iter().map(|x| x.score(&tree)).sum();
     let chosen = if partitioned {
         &args.model
     } else {
         &parts[0].model
     };
-    let mut stats=format!("model={}\ndatatype={alphabet}\ntaxa={}\nlnL={total:.10}\nbootstrap={}\nsearch={}\nstarts={}\nstart_lnL={scores:?}\ntime={:.3} seconds\n",chosen,tree.n,args.bootstrap,args.search,scores.len(),now.elapsed().as_secs_f64());
+    let mut stats = format!(
+        "model={}\ndatatype={alphabet}\ntaxa={}\nlnL={total:.10}\nbootstrap={}\nsupport_method={}\nsearch={}\nstarts={}\nstart_lnL={scores:?}\ntime={:.3} seconds\n",
+        chosen,
+        tree.n,
+        args.bootstrap,
+        args.support,
+        args.search,
+        scores.len(),
+        now.elapsed().as_secs_f64()
+    );
     stats.push_str(&report);
-    let k = parameter_count(tree.n, &parts);
+    let k = parameter_count(tree.n, &parts, args.proportional);
     let criteria = Criteria::from_count(k, len, total);
     writeln!(stats, "k={k}\nAIC={}\nBIC={}", criteria.aic, criteria.bic)?;
     if let Some(v) = criteria.aicc {
@@ -2493,8 +2713,15 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         if let Some(v) = x.alpha {
             writeln!(stats, "gamma{suffix}={v}")?;
         }
+        if let Some(ref cats) = x.freerate {
+            let desc: Vec<String> = cats.iter().map(|(r, w)| format!("{w:.5}:{r:.5}")).collect();
+            writeln!(stats, "freerate{suffix}={}", desc.join(","))?;
+        }
         if let Some(v) = x.pinv {
             writeln!(stats, "pinv{suffix}={v}")?;
+        }
+        if args.proportional && partitioned {
+            writeln!(stats, "partition_rate.{}={:.6}", p.name, x.part_rate)?;
         }
         if x.second.is_some() {
             writeln!(stats, "mixture{suffix}=LG:0.5,WAG:0.5")?;
@@ -2519,17 +2746,34 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     if args.guided {
         ensemble.write(&prefix, &a.names, &mut stats, args.starts)?;
     }
-    if args.bootstrap > 0 {
+    if finalists.len() >= 2 {
+        diagnostics::write_topology_tests(&format!("{prefix}.tests.tsv"), &finalists, 10_000)?;
+    }
+    if need_boot {
         fs::write(format!("{prefix}.boot"), trees)?;
     }
     if !args.no_signals {
-        crate::signal::write(&format!("{prefix}.signals.tsv"), &tree, &data, &a.names)?;
+        let scfl_map = if args.scfl && b.len() == 1 {
+            Some(diagnostics::scf_likelihood(&tree, &b[0]))
+        } else {
+            None
+        };
+        crate::signal::write_with_scfl(
+            &format!("{prefix}.signals.tsv"),
+            &tree,
+            &data,
+            &a.names,
+            scfl_map.as_ref(),
+        )?;
+        let failed = diagnostics::write_composition(
+            &format!("{prefix}.composition.tsv"),
+            &a,
+            if aa { 20 } else { 4 },
+        )?;
+        writeln!(stats, "composition_failed={failed}")?;
     }
     fs::write(format!("{prefix}.stats"), &stats)?;
-    fs::write(
-        format!("{prefix}.treefile"),
-        tree.newick(&a.names, &support, args.bootstrap),
-    )?;
+    fs::write(format!("{prefix}.treefile"), tree_newick)?;
     print!("{stats}");
     Ok(())
 }
@@ -3486,4 +3730,68 @@ fn shared_plan_marks_only_affected_ancestors() {
     let fast = b.terms(&t, edge, &mut slots[0]);
     let fresh = b.terms(&t, edge, &mut []);
     assert!((b.eval(&fast, 0.12) - b.eval(&fresh, 0.12)).abs() < 1e-8);
+}
+
+#[test]
+fn new_empirical_matrices_freerate_and_proportional_partitions() {
+    let a = Alignment::read(
+        ">a\nARNDCQEGHILKMFPSTWYV\n>b\nVRNDCQEGHILKMFPSTWYV\n>c\nGYNDCQEGHILKMFPSTWYV\n>d\nYYNDCQEGHILKMFPSTWYV\n",
+        true,
+    )
+    .unwrap();
+    let data = a.patterns(0);
+    for name in ["JTT", "VT", "MTREV", "CPREV", "Q.PFAM"] {
+        let b = Block::new(name, data.clone());
+        let p = b.kernel.projection(0.25);
+        let pi = b.kernel.root.map(|x| x * x);
+        assert!((pi.sum() - 1.).abs() < 1e-12, "{name}");
+        let q = b.kernel.projection(1e-7);
+        assert!(
+            ((1. - pi.dot(&q.diagonal())) / 1e-7 - 1.).abs() < 1e-4,
+            "{name}"
+        );
+        for i in 0..20 {
+            assert!((p.row(i).sum() - 1.).abs() < 1e-12);
+            for j in 0..20 {
+                assert!((pi[i] * p[(i, j)] - pi[j] * p[(j, i)]).abs() < 1e-12);
+            }
+        }
+    }
+    assert_eq!(parameters("LG+R2"), 2);
+    assert_eq!(parameters("LG+F+R3"), 23);
+    assert_eq!(parameters("GTR+R4"), 14);
+    assert!(canonical("LG+G4+R2").is_err());
+    assert!(canonical("LG+R2+R3").is_err());
+    let mut fr = Block::new("Q.PFAM+R3", data.clone());
+    let mut t = data.start_states(20);
+    let before = fr.score(&t);
+    fr.update(&t);
+    let after = fr.score(&t);
+    assert!(after >= before - 1e-8);
+    let cats = fr.freerate.as_ref().unwrap();
+    assert!((cats.iter().map(|c| c.1).sum::<f64>() - 1.0).abs() < 1e-12);
+    assert!((cats.iter().map(|c| c.0 * c.1).sum::<f64>() - 1.0).abs() < 1e-12);
+
+    // Edge-proportional partition rates: conserved block vs divergent block.
+    let slow = Alignment::read(
+        ">a\nAAAAAAAAAA\n>b\nAAAAAAAAAA\n>c\nAAAAAAAAAA\n>d\nAAAAAAAAAV\n",
+        true,
+    )
+    .unwrap();
+    let fast = Alignment::read(
+        ">a\nARNDCQEGHI\n>b\nLKMFPSTWYV\n>c\nQEGHILKMFP\n>d\nSTWYVARNDC\n",
+        true,
+    )
+    .unwrap();
+    let mut blocks = vec![
+        Block::new("LG", slow.patterns(0)),
+        Block::new("LG", fast.patterns(0)),
+    ];
+    sweep(&mut t, &blocks);
+    let before_prop: f64 = blocks.iter().map(|b| b.score(&t)).sum();
+    optimize_part_rates(&mut t, &mut blocks);
+    let after_prop: f64 = blocks.iter().map(|b| b.score(&t)).sum();
+    assert!(after_prop >= before_prop - 1e-6);
+    assert!(blocks[1].part_rate > blocks[0].part_rate);
+    assert!(((blocks[0].part_rate + blocks[1].part_rate) * 0.5 - 1.0).abs() < 1e-12);
 }

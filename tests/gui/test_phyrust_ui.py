@@ -112,3 +112,21 @@ def test_guided_protein_search(window):
     assert all(params[k] == v for k, v in controls.items())
     window.params.set_params(dict(model='AUTO-BIC'))
     assert window.params.pr_search.currentData() == 'SPR'
+
+
+def test_phase2_controls_and_support_roundtrip(window, tmp_path):
+    from phyml_core import presets
+    window.engine_setting = 'phyrust'
+    window.update_models()
+    controls = dict(datatype='aa', model='Q.PFAM+R3', support_method='abayes', phyrust_scfl=True)
+    window.params.set_params(controls)
+    cfg = window.get_current_config()
+    assert cfg['model'] == 'Q.PFAM+R3' and cfg['support_method'] == 'abayes' and cfg['phyrust_scfl'] is True
+    assert not window.params.le_bootstrap_replicates.isEnabled()
+    window.params.set_params(dict(support_method='tbe'))
+    assert window.params.le_bootstrap_replicates.isEnabled()
+    window.params.set_params(dict(model='PARTITIONED', phyrust_partitions=str(tmp_path/'p.txt'),
+                                  phyrust_proportional=True))
+    assert not window.params.pr_proportional.isHidden()
+    extracted = presets.extract(window.get_current_config())
+    assert extracted['phyrust_proportional'] is True and extracted['phyrust_scfl'] is True

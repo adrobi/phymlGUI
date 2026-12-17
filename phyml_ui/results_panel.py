@@ -147,8 +147,13 @@ class ResultsPanel(QTabWidget):
                 fields.append(('phyrust_mixture', 'mixture'))
             if last.stats.get('pinv'):
                 fields.append(('stats_field_pinv', 'pinv'))
-            labels = {'partition': 'phyrust_part_result', 'criterion': 'phyrust_criterion',
-                      'gamma': 'stats_field_gamma', 'pinv': 'stats_field_pinv'}
+            if last.stats.get('freerate'):
+                fields.append(('phyrust_freerate', 'freerate'))
+            if last.stats.get('composition_failed') is not None and last.stats.get('composition_failed') != '':
+                fields.append(('phyrust_comp_failed', 'composition_failed'))
+            labels = {'partition': 'phyrust_part_result', 'partition_rate': 'phyrust_part_rate',
+                      'criterion': 'phyrust_criterion', 'gamma': 'stats_field_gamma',
+                      'freerate': 'phyrust_freerate', 'pinv': 'stats_field_pinv'}
             if last.stats.get('model') == 'PARTITIONED':
                 fields.extend((labels[k.split('.')[0]], k) for k in sorted(last.stats)
                               if '.' in k and k.split('.')[0] in labels)

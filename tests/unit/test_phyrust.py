@@ -262,3 +262,77 @@ def test_phyrust_pipeline_writes_utf8_phylip_under_non_utf8_locale(tmp_path, mon
     result = PipelineRunner(params, str(source), paths).run()
     assert result.success, result.files
     assert Path(result.files[0].tree).read_text(encoding='utf-8').count('Волк') == 1
+
+
+def test_phase2_matrices_freerate_support_and_diagnostics(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    aa_src = tmp_path / 'prot.fa'
+    aa_src.write_text(
+        '>t1\nARNDCQEGHILKMFPSTWYVARNDCQEGHILK\n'
+        '>t2\nARNDCQEGHILKMFPSTWYVARNDCQEGHILR\n'
+        '>t3\nMFPSTWYVARNDCQEGHILKARNDCQEGHILK\n'
+        '>t4\nMFPSTWYVARNDCQEGHILKARNDCQEGHILE\n'
+        '>t5\nQEGHILKMFPSTWYVARNDCARNDCQEGHILK\n'
+    )
+    # 1. New empirical matrices + FreeRate + aBayes + sCF_L + composition test
+    for model, support in [('Q.PFAM+R3', 'abayes'), ('JTT+G4', 'sh-alrt'), ('VT', 'tbe'), ('MTREV', '0'), ('CPREV', '0')]:
+        params = dict(datatype='aa', model=model, support_method=support,
+                      bootstrap_replicates='2', phyrust_scfl=(support == 'abayes'))
+        assert not engine.validate(params, paths)
+        subprocess.run(engine.command(exe, str(aa_src), params), check=True)
+        outputs = engine.outputs(str(aa_src))
+        stats = engine.parse_stats(outputs)
+        assert float(stats['lnL']) < 0
+        assert 'composition' in stats and len(stats['composition']) == 5
+        if model == 'Q.PFAM+R3':
+            assert 'freerate' in stats and len(stats['freerate'].split(',')) == 3
+            assert all('sCF_L' in r for r in stats['signals'])
+            tree = Phylo.read(outputs.tree, 'newick')
+            confs = [c.confidence for c in tree.get_nonterminals() if c.confidence is not None]
+            assert confs and all(0.0 <= v <= 1.0 for v in confs)
+        elif support == 'sh-alrt':
+            tree = Phylo.read(outputs.tree, 'newick')
+            confs = [c.confidence for c in tree.get_nonterminals() if c.confidence is not None]
+            assert confs and all(0.0 <= v <= 100.0 for v in confs)
+        elif support == 'tbe':
+            tree = Phylo.read(outputs.tree, 'newick')
+            confs = [c.confidence for c in tree.get_nonterminals() if c.confidence is not None]
+            assert confs and all(0.0 <= v <= 100.0 for v in confs)
+
+    # 2. DNA FreeRate + proportional partitions (conserved mixed-base block vs divergent block)
+    dna_src = tmp_path / 'dna_parts.fa'
+    dna_src.write_text(
+        '>a\nACGTACGTACACGTACGTAC\n>b\nACGTACGTACACGTACGTAT\n'
+        '>c\nACGTACGTACTGCATGCATG\n>d\nACGTACGTGGTGCATGCATC\n'
+    )
+    part_file = tmp_path / 'parts.txt'
+    part_file.write_text('HKY85, slow = 1-10\nGTR+R2, fast = 11-20\n')
+    params = dict(datatype='nt', model='PARTITIONED', phyrust_partitions=str(part_file),
+                  phyrust_proportional=True, support_method='abayes')
+    assert not engine.validate(params, paths)
+    subprocess.run(engine.command(exe, str(dna_src), params), check=True)
+    stats = engine.parse_stats(engine.outputs(str(dna_src)))
+    assert float(stats['partition_rate.fast']) > float(stats['partition_rate.slow'])
+
+    # 3. Independent IQ-TREE 2 cross-check on all 5 new empirical matrices (fixed tree + branch lengths)
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    if iqtree:
+        for model in ('JTT', 'VT', 'MTREV', 'CPREV', 'Q.PFAM'):
+            subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', model, '--no-signals'], check=True)
+            pr_lnl = float(engine.parse_stats(engine.outputs(str(aa_src)))['lnL'])
+            tree_file = engine.outputs(str(aa_src)).tree
+            prefix = str(tmp_path / f'iq_{model}')
+            iq_model = {'MTREV': 'mtREV', 'CPREV': 'cpREV', 'Q.PFAM': 'Q.pfam'}.get(model, model)
+            res = subprocess.run(
+                [iqtree, '-s', str(aa_src), '-m', iq_model, '-te', tree_file, '-blfix', '-pre', prefix, '-redo', '-quiet'],
+                capture_output=True, text=True, check=True,
+            )
+            iq_txt = Path(prefix + '.iqtree').read_text(encoding='utf-8')
+            iq_lnl = next(float(line.split(':')[1].split()[0]) for line in iq_txt.splitlines()
+                          if line.startswith('Log-likelihood of the tree:'))
+            assert pr_lnl == pytest.approx(iq_lnl, abs=1e-4), f'{model}: PhyRust={pr_lnl} vs IQ-TREE={iq_lnl}'

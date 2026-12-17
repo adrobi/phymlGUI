@@ -214,9 +214,12 @@ class PipelineRunner:
         phylip = alignment.phylip_path(target)
         outputs = engine.outputs(phylip)
         existing = [phylip, outputs.tree, outputs.stats, outputs.boot_trees, outputs.log]
-        if engine.key == 'phyrust' and self._params.get('phyrust_search') == 'GUIDED':
+        if engine.key == 'phyrust':
             existing.extend(phylip + '.phyrust.' + suffix for suffix in
-                            ('ensemble.tsv', 'ensemble.nwk', 'medoid.nwk'))
+                            ('composition.tsv', 'tests.tsv'))
+            if self._params.get('phyrust_search') == 'GUIDED':
+                existing.extend(phylip + '.phyrust.' + suffix for suffix in
+                                ('ensemble.tsv', 'ensemble.nwk', 'medoid.nwk'))
         if engine.key == 'raxml':
             existing.extend([phylip + '.raxml.support', phylip + '.raxml.supportTBE'])
         if not aligned:
@@ -294,8 +297,8 @@ class PipelineRunner:
         stats.update({k: parsed[k] for k in ('AIC', 'AICc', 'BIC', 'k', 'models') if parsed.get(k)})
         if engine.key == 'phyrust':
             if parsed.get('model') == 'PARTITIONED':
-                stats.update({k: v for k, v in parsed.items() if k.startswith(('partition.', 'parameters.', 'frequencies.', 'pinv.', 'gamma.', 'criterion.'))})
-            stats.update({k: parsed[k] for k in ('pinv', 'signals', 'starts', 'search', 'start_lnL', 'criterion', 'selection_basis', 'frequencies', 'guided', 'max_starts', 'unique_topologies', 'medoid_rank', 'mixture') if k in parsed})
+                stats.update({k: v for k, v in parsed.items() if k.startswith(('partition.', 'partition_rate.', 'parameters.', 'frequencies.', 'pinv.', 'gamma.', 'freerate.', 'criterion.'))})
+            stats.update({k: parsed[k] for k in ('pinv', 'freerate', 'support_method', 'composition_failed', 'composition', 'topology_tests', 'signals', 'starts', 'search', 'start_lnL', 'criterion', 'selection_basis', 'frequencies', 'guided', 'max_starts', 'unique_topologies', 'medoid_rank', 'mixture') if k in parsed})
         return tree, stats
 
     def _execute(self, argv: List[str], cancel_key: str, show_output: bool) -> int:
