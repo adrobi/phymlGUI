@@ -11,6 +11,9 @@ pub struct Model {
     pub alpha: Option<f64>,
     pub pinv: Option<f64>,
     dimensions: usize,
+    lambda: Vector,
+    left_ev: Matrix,
+    right_ev: Matrix,
 }
 impl Model {
     pub fn new(name: &str, data: &Patterns) -> Self {
@@ -31,7 +34,7 @@ impl Model {
             counts.apply(|x: &mut f64| *x = x.max(1e-6));
             pi = counts / counts.sum();
         }
-        Self {
+        let mut model = Self {
             pi,
             alpha,
             pinv,
@@ -42,22 +45,66 @@ impl Model {
                 "GTR" => 5,
                 _ => 1,
             },
-        }
+            lambda: Vector::zeros(),
+            left_ev: Matrix::identity(),
+            right_ev: Matrix::identity(),
+        };
+        model.decompose();
+        model
     }
-    pub fn transition(&self, t: f64) -> Matrix {
-        let mut q = Matrix::zeros();
+    fn decompose(&mut self) {
+        let mut sym = Matrix::zeros();
+        let root = self.pi.map(f64::sqrt);
         for ((i, j), r) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
             .into_iter()
             .zip(self.rates)
         {
-            q[(i, j)] = r * self.pi[j];
-            q[(j, i)] = r * self.pi[i];
+            let off = r * root[i] * root[j];
+            sym[(i, j)] = off;
+            sym[(j, i)] = off;
+            sym[(i, i)] -= r * self.pi[j];
+            sym[(j, j)] -= r * self.pi[i];
         }
+        let scale = -self.pi.dot(&sym.diagonal());
+        let eig = (sym / scale).symmetric_eigen();
+        let mut left = Matrix::zeros();
+        let mut right = Matrix::zeros();
         for i in 0..4 {
-            q[(i, i)] = -q.row(i).sum();
+            for k in 0..4 {
+                left[(i, k)] = eig.eigenvectors[(i, k)] / root[i];
+                right[(k, i)] = eig.eigenvectors[(i, k)] * root[i];
+            }
         }
-        let scale = -self.pi.dot(&q.diagonal());
-        (q * (t / scale)).exp()
+        self.lambda = eig.eigenvalues;
+        self.left_ev = left;
+        self.right_ev = right;
+    }
+    pub fn transition(&self, t: f64) -> Matrix {
+        if cfg!(feature = "reference") {
+            let mut q = Matrix::zeros();
+            for ((i, j), r) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+                .into_iter()
+                .zip(self.rates)
+            {
+                q[(i, j)] = r * self.pi[j];
+                q[(j, i)] = r * self.pi[i];
+            }
+            for i in 0..4 {
+                q[(i, i)] = -q.row(i).sum();
+            }
+            let scale = -self.pi.dot(&q.diagonal());
+            return (q * (t / scale)).exp();
+        }
+        let exp = self.lambda.map(|l| (l * t).exp());
+        let mut scaled = self.left_ev;
+        for k in 0..4 {
+            scaled.column_mut(k).scale_mut(exp[k]);
+        }
+        let mut p = scaled * self.right_ev;
+        for v in p.iter_mut() {
+            *v = v.max(0.);
+        }
+        p
     }
     fn rate_index(&self, i: usize) -> usize {
         match self.dimensions {
@@ -73,6 +120,7 @@ impl Model {
         } else {
             self.rates[self.rate_index(i)] = x;
         }
+        self.decompose();
     }
 }
 
@@ -291,21 +339,140 @@ impl Tree {
         }
     }
     pub fn score(&self, d: &Patterns, m: &Model, root: usize) -> f64 {
-        let mut logs = vec![[f64::NEG_INFINITY; 5]; d.columns.len()];
-        for (k, c) in self.matrices(m).iter().enumerate() {
+        let classes = self.matrices(m);
+        let compute = |c: &Class| {
             let x = self.profile(root, usize::MAX, d, &c.matrices, &mut None);
-            for (j, v) in x.values.iter().enumerate() {
-                logs[j][k] = c.log_weight + x.scale[j] + m.pi.dot(v).ln();
+            x.values
+                .iter()
+                .enumerate()
+                .map(|(j, v)| c.log_weight + x.scale[j] + m.pi.dot(v).ln())
+                .collect::<Vec<_>>()
+        };
+        let per_class: Vec<Vec<f64>> =
+            if classes.len() > 1 && d.columns.len() >= 128 && rayon::current_num_threads() > 1 {
+                classes.par_iter().map(compute).collect()
+            } else {
+                classes.iter().map(compute).collect()
+            };
+        let mut total = 0.;
+        for (j, (_, w)) in d.columns.iter().enumerate() {
+            let mut row = [f64::NEG_INFINITY; 5];
+            for (k, vals) in per_class.iter().enumerate() {
+                row[k] = vals[j];
             }
+            total += *w as f64 * log_mix(&row);
         }
-        logs.iter()
-            .zip(&d.columns)
-            .map(|(row, (_, w))| *w as f64 * log_mix(row))
-            .sum()
+        total
     }
     fn optimize_edge(&mut self, d: &Patterns, m: &Model, p: &mut [Class], i: usize) -> f64 {
         let [a, b] = self.edges[i].ends;
-        let mut max_scale = vec![f64::NEG_INFINITY; d.columns.len()];
+        let n_sites = d.columns.len();
+        let accelerated = p[0].accelerated && !cfg!(feature = "reference");
+        let mut max_scale = vec![f64::NEG_INFINITY; n_sites];
+        if accelerated {
+            let mut var_classes: Vec<(f64, Vec<Vector>, Vec<f64>)> = Vec::with_capacity(p.len());
+            let mut inv_probs = vec![0.; n_sites];
+            let mut inv_scales = vec![f64::NEG_INFINITY; n_sites];
+            for c in p.iter_mut() {
+                let left = self.profile(a, b, d, &c.matrices, &mut c.cache);
+                let right = self.profile(b, a, d, &c.matrices, &mut c.cache);
+                if c.rate == 0. {
+                    for j in 0..n_sites {
+                        let prob = left.values[j].component_mul(&m.pi).dot(&right.values[j]);
+                        if prob > 0. {
+                            let s = left.scale[j] + right.scale[j] + c.log_weight;
+                            inv_probs[j] = prob;
+                            inv_scales[j] = s;
+                            max_scale[j] = max_scale[j].max(s);
+                        }
+                    }
+                } else {
+                    let mut coeff = Vec::with_capacity(n_sites);
+                    let mut scales = Vec::with_capacity(n_sites);
+                    for j in 0..n_sites {
+                        let s = left.scale[j] + right.scale[j] + c.log_weight;
+                        max_scale[j] = max_scale[j].max(s);
+                        scales.push(s);
+                        coeff.push(
+                            (m.right_ev * left.values[j])
+                                .component_mul(&(m.right_ev * right.values[j])),
+                        );
+                    }
+                    var_classes.push((c.rate, coeff, scales));
+                }
+            }
+            for j in 0..n_sites {
+                if inv_scales[j].is_finite() {
+                    inv_probs[j] *= (inv_scales[j] - max_scale[j]).exp();
+                }
+            }
+            for (_, _, scales) in &mut var_classes {
+                for (s, &mx) in scales.iter_mut().zip(&max_scale) {
+                    *s = (*s - mx).exp();
+                }
+            }
+            let evaluate = |length: f64| {
+                let mut probs = inv_probs.clone();
+                for (rate, coeff, weights) in &var_classes {
+                    let exp = m.lambda.map(|l| (l * length * *rate).exp());
+                    for j in 0..n_sites {
+                        probs[j] += weights[j] * coeff[j].dot(&exp).max(0.);
+                    }
+                }
+                probs
+                    .iter()
+                    .zip(&d.columns)
+                    .map(|(prob, (_, w))| *w as f64 * prob.ln())
+                    .sum::<f64>()
+            };
+            let derivs = |length: f64| -> Option<[f64; 3]> {
+                let mut probs = inv_probs.clone();
+                let mut g_vec = vec![0.; n_sites];
+                let mut h_vec = vec![0.; n_sites];
+                for (rate, coeff, weights) in &var_classes {
+                    let f0 = m.lambda.map(|l| (l * length * *rate).exp());
+                    let f1 = f0.component_mul(&m.lambda) * *rate;
+                    let f2 = f1.component_mul(&m.lambda) * *rate;
+                    for j in 0..n_sites {
+                        let c = &coeff[j];
+                        let vp = c.dot(&f0);
+                        if !(vp > 0. && vp.is_finite()) {
+                            return None;
+                        }
+                        let w = weights[j];
+                        probs[j] += w * vp;
+                        g_vec[j] += w * c.dot(&f1);
+                        h_vec[j] += w * c.dot(&f2);
+                    }
+                }
+                let mut out = [0.; 3];
+                for (j, (_, w)) in d.columns.iter().enumerate() {
+                    let g = g_vec[j] / probs[j];
+                    let weight = *w as f64;
+                    out[0] += weight * probs[j].ln();
+                    out[1] += weight * g;
+                    out[2] += weight * (h_vec[j] / probs[j] - g * g);
+                }
+                out.iter().all(|v| v.is_finite()).then_some(out)
+            };
+            let length = newton_1d(self.edges[i].length, derivs)
+                .map(|(x, _)| x)
+                .unwrap_or_else(|start| maximize(start, 1e-7, 10., evaluate));
+            self.edges[i].length = length;
+            for c in p {
+                if let Some(cache) = &mut c.cache {
+                    self.invalidate(a, b, cache);
+                    self.invalidate(b, a, cache);
+                }
+                c.matrices[i] = m.transition(length * c.rate);
+            }
+            return evaluate(length)
+                + max_scale
+                    .iter()
+                    .zip(&d.columns)
+                    .map(|(s, (_, w))| s * (*w as f64))
+                    .sum::<f64>();
+        }
         let mut terms: Vec<_> = p
             .iter_mut()
             .map(|c| {
@@ -333,12 +500,11 @@ impl Tree {
                 *s = (*s - mx).exp();
             }
         }
-        let accelerated = p[0].accelerated;
         let evaluate = |length| {
-            let mut probs = vec![0.; d.columns.len()];
+            let mut probs = vec![0.; n_sites];
             for term in &terms {
                 let mat = m.transition(length * term.rate);
-                accumulate(term, &mat, &mut probs, accelerated);
+                accumulate(term, &mat, &mut probs, false);
             }
             probs
                 .iter()
@@ -389,35 +555,146 @@ impl Tree {
     }
 }
 
-// Golden-section search on log coordinates, retaining the incumbent on ties.
-pub(crate) fn maximize(x: f64, min: f64, max: f64, mut f: impl FnMut(f64) -> f64) -> f64 {
-    let (mut lo, mut hi) = (min.ln(), max.ln());
-    let mut best = (x, f(x));
-    let mut eval = |z: f64| {
-        let v = f(z.exp());
-        if v > best.1 {
-            best = (z.exp(), v)
+fn newton_1d(start: f64, mut eval: impl FnMut(f64) -> Option<[f64; 3]>) -> Result<(f64, f64), f64> {
+    let (mut lo, mut hi) = (1e-7, 10.);
+    let mut x = start.clamp(lo, hi);
+    let mut best = (x, f64::NEG_INFINITY);
+    for _ in 0..10 {
+        let [score, g, h] = eval(x).ok_or(best.0)?;
+        if score < best.1 {
+            return Err(best.0);
         }
-        v
-    };
-    let ratio = 0.6180339887498949;
-    let mut a = hi - ratio * (hi - lo);
-    let mut b = lo + ratio * (hi - lo);
-    let (mut fa, mut fb) = (eval(a), eval(b));
-    for _ in 0..24 {
-        if fa < fb {
-            lo = a;
-            a = b;
-            fa = fb;
-            b = lo + ratio * (hi - lo);
-            fb = eval(b);
+        best = (x, score);
+        if (x == lo && g < 0.) || (x == hi && g > 0.) {
+            return Ok(best);
+        }
+        if h >= -1e-14 {
+            return Err(x);
+        }
+        if g > 0. {
+            lo = x;
         } else {
-            hi = b;
-            b = a;
-            fb = fa;
-            a = hi - ratio * (hi - lo);
-            fa = eval(a);
+            hi = x;
         }
+        let delta = -g / h;
+        if delta.abs() < 1e-9 * (1. + x) {
+            return Ok(best);
+        }
+        let next = x + delta;
+        x = if next <= lo && lo > 1e-7 || next >= hi && hi < 10. {
+            (lo + hi) * 0.5
+        } else {
+            next.clamp(lo, hi)
+        };
+    }
+    Err(best.0)
+}
+
+// Brent's method on log coordinates with golden-section fallback,
+// retaining the incumbent on ties.
+pub(crate) fn maximize(x: f64, min: f64, max: f64, mut f: impl FnMut(f64) -> f64) -> f64 {
+    let (mut a, mut b) = (min.ln(), max.ln());
+    let f0 = f(x);
+    let mut best = (x, f0);
+    let mut eval = |z: f64| -> f64 {
+        let pos = z.exp().clamp(min, max);
+        let v = f(pos);
+        if v.is_finite() && (!best.1.is_finite() || v > best.1) {
+            best = (pos, v);
+        }
+        if v.is_finite() {
+            -v
+        } else {
+            f64::INFINITY
+        }
+    };
+    const GOLD: f64 = 0.3819660112501051;
+    let z0 = x.clamp(min, max).ln();
+    let span = b - a;
+    let (mut z, mut fz) = if f0.is_finite() && z0 > a + 0.05 * span && z0 < b - 0.05 * span {
+        (z0, -f0)
+    } else {
+        let mid = a + GOLD * span;
+        (mid, eval(mid))
+    };
+    let (mut w, mut v) = (z, z);
+    let (mut fw, mut fv) = (fz, fz);
+    let (mut d, mut e) = (0.0_f64, 0.0_f64);
+    for _ in 0..28 {
+        let xm = 0.5 * (a + b);
+        let tol1 = 1e-7 * z.abs() + 1e-7;
+        let tol2 = 2.0 * tol1;
+        if (z - xm).abs() <= tol2 - 0.5 * (b - a) {
+            break;
+        }
+        let mut use_golden = true;
+        if e.abs() > tol1 {
+            let r = (z - w) * (fz - fv);
+            let mut q = (z - v) * (fz - fw);
+            let mut p = (z - v) * q - (z - w) * r;
+            q = 2.0 * (q - r);
+            if q > 0.0 {
+                p = -p;
+            } else {
+                q = -q;
+            }
+            let etemp = e;
+            e = d;
+            if p.abs() < (0.5 * q * etemp).abs() && p > q * (a - z) && p < q * (b - z) {
+                d = p / q;
+                let u = z + d;
+                if u - a < tol2 || b - u < tol2 {
+                    d = if z < xm { tol1 } else { -tol1 };
+                }
+                use_golden = false;
+            }
+        }
+        if use_golden {
+            e = if z < xm { b - z } else { a - z };
+            d = GOLD * e;
+        }
+        let u = if d.abs() >= tol1 {
+            z + d
+        } else if d > 0.0 {
+            z + tol1
+        } else {
+            z - tol1
+        };
+        let fu = eval(u);
+        if fu <= fz {
+            if u >= z {
+                a = z;
+            } else {
+                b = z;
+            }
+            v = w;
+            fv = fw;
+            w = z;
+            fw = fz;
+            z = u;
+            fz = fu;
+        } else {
+            if u < z {
+                a = u;
+            } else {
+                b = u;
+            }
+            if fu <= fw || w == z {
+                v = w;
+                fv = fw;
+                w = u;
+                fw = fu;
+            } else if fu <= fv || v == z || v == w {
+                v = u;
+                fv = fu;
+            }
+        }
+    }
+    if (z - min.ln()).abs() < 0.05 {
+        eval(min.ln());
+    }
+    if (max.ln() - z).abs() < 0.05 {
+        eval(max.ln());
     }
     best.0
 }

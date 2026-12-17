@@ -470,13 +470,17 @@ fn ranking_workers(blocks: &[Block], limit: usize) -> usize {
     (rayon::current_num_threads().min(limit) / active).max(1)
 }
 
+fn cache_budget_mib(workers: usize) -> u32 {
+    std::env::var("PHYRUST_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(if workers == 1 { 1024 } else { 256 })
+}
+
 fn cache(blocks: &[Block], workers: usize) -> Vec<BlockCache> {
     let bytes = cache_bytes(blocks);
     // Budget for retained numeric arrays, excluding transient workspaces.
-    let budget = std::env::var("PHYRUST_CACHE_MIB")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(if workers == 1 { 1024 } else { 256 });
+    let budget = cache_budget_mib(workers);
     let available = budget as u128 * 1024 * 1024 / blocks[0].concurrent_starts as u128;
     let enabled = bytes * workers as u128 <= available;
     blocks
@@ -510,6 +514,81 @@ fn adjacency(t: &Tree) -> Vec<[(usize, usize); 3]> {
     links
 }
 
+thread_local! {
+    static MAT_SCRATCH: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    static EVAL_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>, Vec<f64>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+fn fill_tip_20(p: &[f64; 400], tip_row: &[u32], dst: &mut [f64]) {
+    let columns = p.as_chunks::<20>().0;
+    let mut missing = None;
+    for (out_col, &raw_mask) in dst.as_chunks_mut::<20>().0.iter_mut().zip(tip_row) {
+        let mut mask = raw_mask;
+        if mask.is_power_of_two() {
+            *out_col = columns[mask.trailing_zeros() as usize];
+        } else if mask == (1 << 20) - 1 {
+            *out_col = *missing.get_or_insert_with(|| {
+                let mut sum = [0.; 20];
+                for col in columns {
+                    for i in 0..20 {
+                        sum[i] += col[i];
+                    }
+                }
+                sum
+            });
+        } else {
+            out_col.fill(0.);
+            while mask != 0 {
+                let src = &columns[mask.trailing_zeros() as usize];
+                for i in 0..20 {
+                    out_col[i] += src[i];
+                }
+                mask &= mask - 1;
+            }
+        }
+    }
+}
+
+fn mul_tip_20(p: &[f64; 400], tip_row: &[u32], dst: &mut [f64]) {
+    let columns = p.as_chunks::<20>().0;
+    let mut missing = None;
+    for (out_col, &raw_mask) in dst.as_chunks_mut::<20>().0.iter_mut().zip(tip_row) {
+        let mut mask = raw_mask;
+        if mask.is_power_of_two() {
+            let src = &columns[mask.trailing_zeros() as usize];
+            for i in 0..20 {
+                out_col[i] *= src[i];
+            }
+        } else if mask == (1 << 20) - 1 {
+            let src = missing.get_or_insert_with(|| {
+                let mut sum = [0.; 20];
+                for col in columns {
+                    for i in 0..20 {
+                        sum[i] += col[i];
+                    }
+                }
+                sum
+            });
+            for i in 0..20 {
+                out_col[i] *= src[i];
+            }
+        } else {
+            let mut sum = [0.; 20];
+            while mask != 0 {
+                let src = &columns[mask.trailing_zeros() as usize];
+                for i in 0..20 {
+                    sum[i] += src[i];
+                }
+                mask &= mask - 1;
+            }
+            for i in 0..20 {
+                out_col[i] *= sum[i];
+            }
+        }
+    }
+}
+
 struct Pruning<'a> {
     block: &'a Block,
     kernel: &'a Kernel,
@@ -533,41 +612,8 @@ impl Pruning<'_> {
             let mut out = Mat::zeros(20, m);
             if let Some(x) = child {
                 crate::simd::mat_mul_20(&p, x.as_slice(), out.as_mut_slice());
-                return out;
-            }
-            let columns = p.as_chunks::<20>().0;
-            let tip_row = &self.block.tips[v * m..(v + 1) * m];
-            let mut missing = None;
-            for (dst, &raw_mask) in out
-                .as_mut_slice()
-                .as_chunks_mut::<20>()
-                .0
-                .iter_mut()
-                .zip(tip_row)
-            {
-                let mut mask = raw_mask;
-                if mask.is_power_of_two() {
-                    *dst = columns[mask.trailing_zeros() as usize];
-                } else if mask == (1 << 20) - 1 {
-                    // Preserve the sum in state order even for normalized rows.
-                    *dst = *missing.get_or_insert_with(|| {
-                        let mut sum = [0.; 20];
-                        for col in columns {
-                            for i in 0..20 {
-                                sum[i] += col[i];
-                            }
-                        }
-                        sum
-                    });
-                } else {
-                    while mask != 0 {
-                        let src = &columns[mask.trailing_zeros() as usize];
-                        for i in 0..20 {
-                            dst[i] += src[i];
-                        }
-                        mask &= mask - 1;
-                    }
-                }
+            } else {
+                fill_tip_20(&p, &self.block.tips[v * m..(v + 1) * m], out.as_mut_slice());
             }
             return out;
         }
@@ -622,12 +668,38 @@ impl Pruning<'_> {
         }
     }
     fn plain(&mut self, u: usize, parent: usize) -> Mat<f64> {
+        let m = self.block.data.columns.len();
         if u < self.tree.n {
-            return Mat::from_fn(self.block.pi.len(), self.scale.len(), |i, j| {
+            return Mat::from_fn(self.block.pi.len(), m, |i, j| {
                 f64::from(self.block.data.columns[j].0[u] & (1 << i) != 0)
             });
         }
-        let mut x = Mat::from_element(self.block.pi.len(), self.scale.len(), 1.);
+        if self.kernel.left_ev_20.is_some() && !cfg!(feature = "reference") {
+            let [(v0, l0), (v1, l1)] = self.children(u, parent);
+            let c0 = (v0 >= self.tree.n).then(|| self.plain(v0, u));
+            let c1 = (v1 >= self.tree.n).then(|| self.plain(v1, u));
+            let mut x = self.project(v0, l0, c0.as_ref());
+            let p1 = self.kernel.projection_20(l1 * self.rate);
+            if let Some(ref child1) = c1 {
+                MAT_SCRATCH.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    buf.resize(20 * m, 0.);
+                    crate::simd::mat_mul_20(&p1, child1.as_slice(), &mut buf[..20 * m]);
+                    for (dst, &src) in x.as_mut_slice().iter_mut().zip(&buf[..20 * m]) {
+                        *dst *= src;
+                    }
+                });
+            } else {
+                mul_tip_20(
+                    &p1,
+                    &self.block.tips[v1 * m..(v1 + 1) * m],
+                    x.as_mut_slice(),
+                );
+            }
+            Self::normalize(&mut x, self.scale);
+            return x;
+        }
+        let mut x = Mat::from_element(self.block.pi.len(), m, 1.);
         for (v, length) in self.children(u, parent) {
             let child = (v >= self.tree.n).then(|| self.plain(v, u));
             x.component_mul_assign(&self.project(v, length, child.as_ref()));
@@ -639,7 +711,63 @@ impl Pruning<'_> {
     // descend at most stride-1 levels to stored values or tips.
     fn combine(&self, children: [(usize, f64); 2], entries: &ClassCache) -> Scaled {
         let n = self.tree.n;
-        let mut logs = vec![0.; self.scale.len()];
+        let m = self.block.data.columns.len();
+        let mut logs = vec![0.; m];
+        if self.kernel.left_ev_20.is_some() && !cfg!(feature = "reference") {
+            let [(v0, l0), (v1, l1)] = children;
+            let mut profile = if v0 < n {
+                self.project(v0, l0, None)
+            } else {
+                let entry = entries[v0 - n].as_ref().unwrap();
+                let temporary;
+                let child = match &entry.value {
+                    Some(x) => x,
+                    None => {
+                        temporary = self.combine(entry.children, entries);
+                        &temporary
+                    }
+                };
+                if n >= 256 {
+                    for (s, l) in logs.iter_mut().zip(&child.logs) {
+                        *s += l;
+                    }
+                }
+                self.project(v0, l0, Some(&child.profile))
+            };
+            let p1 = self.kernel.projection_20(l1 * self.rate);
+            if v1 < n {
+                mul_tip_20(
+                    &p1,
+                    &self.block.tips[v1 * m..(v1 + 1) * m],
+                    profile.as_mut_slice(),
+                );
+            } else {
+                let entry = entries[v1 - n].as_ref().unwrap();
+                let temporary;
+                let child = match &entry.value {
+                    Some(x) => x,
+                    None => {
+                        temporary = self.combine(entry.children, entries);
+                        &temporary
+                    }
+                };
+                if n >= 256 {
+                    for (s, l) in logs.iter_mut().zip(&child.logs) {
+                        *s += l;
+                    }
+                }
+                MAT_SCRATCH.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    buf.resize(20 * m, 0.);
+                    crate::simd::mat_mul_20(&p1, child.profile.as_slice(), &mut buf[..20 * m]);
+                    for (dst, &src) in profile.as_mut_slice().iter_mut().zip(&buf[..20 * m]) {
+                        *dst *= src;
+                    }
+                });
+            }
+            Self::normalize(&mut profile, &mut logs);
+            return Scaled { profile, logs };
+        }
         let [mut profile, right] = children.map(|(v, length)| {
             if v < n {
                 return self.project(v, length, None);
@@ -827,18 +955,19 @@ impl Block {
                     pruning.rebuild(u, children, entries);
                 }
             }
-            let mut side = |u, v| {
-                let mut pruning = Pruning {
-                    block: self,
-                    kernel,
-                    tree: t,
-                    links,
-                    rate,
-                    scale: &mut scale,
-                };
-                if let (Some(right_ev), false) = (&kernel.right_ev_20, cfg!(feature = "reference"))
-                {
-                    let mut out = Mat::zeros(20, constant.len());
+            let mut coeff = if let (Some(right_ev), false) =
+                (&kernel.right_ev_20, cfg!(feature = "reference"))
+            {
+                let m = constant.len();
+                let mut side_into = |u, v, dst: &mut [f64]| {
+                    let mut pruning = Pruning {
+                        block: self,
+                        kernel,
+                        tree: t,
+                        links,
+                        rate,
+                        scale: &mut scale,
+                    };
                     if u >= t.n && !entries.is_empty() {
                         if !shared {
                             pruning.refresh(u, v, entries);
@@ -857,47 +986,115 @@ impl Block {
                                 *s += l;
                             }
                         }
-                        crate::simd::mat_mul_20(
-                            right_ev,
-                            value.profile.as_slice(),
-                            out.as_mut_slice(),
-                        );
+                        crate::simd::mat_mul_20(right_ev, value.profile.as_slice(), dst);
                     } else {
                         let plain = pruning.plain(u, v);
-                        crate::simd::mat_mul_20(right_ev, plain.as_slice(), out.as_mut_slice());
+                        crate::simd::mat_mul_20(right_ev, plain.as_slice(), dst);
                     }
-                    return out;
-                }
-                let mut x = if u >= t.n && !entries.is_empty() {
-                    if !shared {
-                        pruning.refresh(u, v, entries);
-                    }
-                    {
-                        let entry = entries[u - t.n].as_ref().unwrap();
-                        let temporary;
-                        let value = match &entry.value {
-                            Some(x) => x,
-                            None => {
-                                temporary = pruning.combine(entry.children, entries);
-                                &temporary
-                            }
-                        };
-                        if t.n >= 256 {
-                            for (s, l) in scale.iter_mut().zip(&value.logs) {
-                                *s += l;
-                            }
-                        }
-                        value.profile.clone()
-                    }
-                } else {
-                    pruning.plain(u, v)
                 };
-                for mut col in x.column_iter_mut() {
-                    col.component_mul_assign(&kernel.root);
+                let mut out = Mat::zeros(20, m);
+                side_into(a, b, out.as_mut_slice());
+                let mut second_plain = None;
+                if !(b >= t.n && !entries.is_empty()) {
+                    let mut pruning = Pruning {
+                        block: self,
+                        kernel,
+                        tree: t,
+                        links,
+                        rate,
+                        scale: &mut scale,
+                    };
+                    second_plain = Some(pruning.plain(b, a));
+                } else {
+                    let mut pruning = Pruning {
+                        block: self,
+                        kernel,
+                        tree: t,
+                        links,
+                        rate,
+                        scale: &mut scale,
+                    };
+                    if !shared {
+                        pruning.refresh(b, a, entries);
+                    }
                 }
-                kernel.basis.transpose() * x
+                let entry_temp;
+                let b_slice: &[f64] = if let Some(ref plain) = second_plain {
+                    plain.as_slice()
+                } else {
+                    let entry = entries[b - t.n].as_ref().unwrap();
+                    let pruning = Pruning {
+                        block: self,
+                        kernel,
+                        tree: t,
+                        links,
+                        rate,
+                        scale: &mut scale,
+                    };
+                    let value = match &entry.value {
+                        Some(x) => x,
+                        None => {
+                            entry_temp = pruning.combine(entry.children, entries);
+                            &entry_temp
+                        }
+                    };
+                    if t.n >= 256 {
+                        for (s, l) in scale.iter_mut().zip(&value.logs) {
+                            *s += l;
+                        }
+                    }
+                    value.profile.as_slice()
+                };
+                MAT_SCRATCH.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    buf.resize(20 * m, 0.);
+                    crate::simd::mat_mul_20(right_ev, b_slice, &mut buf[..20 * m]);
+                    for (dst, &src) in out.as_mut_slice().iter_mut().zip(&buf[..20 * m]) {
+                        *dst *= src;
+                    }
+                });
+                out
+            } else {
+                let mut side = |u, v| {
+                    let mut pruning = Pruning {
+                        block: self,
+                        kernel,
+                        tree: t,
+                        links,
+                        rate,
+                        scale: &mut scale,
+                    };
+                    let mut x = if u >= t.n && !entries.is_empty() {
+                        if !shared {
+                            pruning.refresh(u, v, entries);
+                        }
+                        {
+                            let entry = entries[u - t.n].as_ref().unwrap();
+                            let temporary;
+                            let value = match &entry.value {
+                                Some(x) => x,
+                                None => {
+                                    temporary = pruning.combine(entry.children, entries);
+                                    &temporary
+                                }
+                            };
+                            if t.n >= 256 {
+                                for (s, l) in scale.iter_mut().zip(&value.logs) {
+                                    *s += l;
+                                }
+                            }
+                            value.profile.clone()
+                        }
+                    } else {
+                        pruning.plain(u, v)
+                    };
+                    for mut col in x.column_iter_mut() {
+                        col.component_mul_assign(&kernel.root);
+                    }
+                    kernel.basis.transpose() * x
+                };
+                side(a, b).component_mul(&side(b, a))
             };
-            let mut coeff = side(a, b).component_mul(&side(b, a));
             pack_protein(&mut coeff);
             Component {
                 second,
@@ -944,87 +1141,100 @@ impl Block {
         }
     }
     fn eval(&self, terms: &Terms, x: f64) -> f64 {
-        let mut probs = terms.constant.clone();
-        for c in &terms.classes {
-            let exp = self.matrix(c.second).lambda.map(|v| (v * x * c.rate).exp());
-            add_class(&c.coeff, &exp, &c.scale, &mut probs);
-        }
-        terms.offset
-            + probs
-                .iter()
-                .zip(&self.data.columns)
-                .map(|(p, (_, w))| p.ln() * (*w as f64))
-                .sum::<f64>()
+        EVAL_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let probs = &mut scratch.0;
+            probs.clear();
+            probs.extend_from_slice(&terms.constant);
+            for c in &terms.classes {
+                let exp = self.matrix(c.second).lambda.map(|v| (v * x * c.rate).exp());
+                add_class(&c.coeff, &exp, &c.scale, probs);
+            }
+            terms.offset
+                + probs
+                    .iter()
+                    .zip(&self.data.columns)
+                    .map(|(p, (_, w))| p.ln() * (*w as f64))
+                    .sum::<f64>()
+        })
     }
     // Scale factors do not depend on the focal edge. The invariant
     // mass enters the denominator once and has zero derivatives.
     fn derivatives(&self, terms: &Terms, x: f64) -> Option<[f64; 3]> {
-        let mut p = terms.constant.clone();
-        let mut d = vec![0.; p.len()];
-        let mut h = vec![0.; p.len()];
-        for c in &terms.classes {
-            let lambda = &self.matrix(c.second).lambda;
-            if c.coeff.nrows() == 20 && crate::simd::enabled() {
-                let f0: [f64; 20] = std::array::from_fn(|i| (lambda[i] * x * c.rate).exp());
-                let f1: [f64; 20] = std::array::from_fn(|i| f0[i] * lambda[i] * c.rate);
-                let f2: [f64; 20] = std::array::from_fn(|i| f1[i] * lambda[i] * c.rate);
-                let start = crate::simd::derivatives_fused_tiles(
-                    c.coeff.as_slice(),
-                    &f0,
-                    &f1,
-                    &f2,
-                    &c.scale,
-                    &mut p,
-                    &mut d,
-                    &mut h,
-                )?;
-                for j in start..p.len() {
-                    let col = c.coeff.column(j);
-                    let mut vp = 0.;
-                    let mut vd = 0.;
-                    let mut vh = 0.;
-                    for i in 0..20 {
-                        let cv = col[i];
-                        vp += cv * f0[i];
-                        vd += cv * f1[i];
-                        vh += cv * f2[i];
+        EVAL_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (p, d, h) = &mut *scratch;
+            let len = terms.constant.len();
+            p.clear();
+            p.extend_from_slice(&terms.constant);
+            d.resize(len, 0.);
+            d[..len].fill(0.);
+            h.resize(len, 0.);
+            h[..len].fill(0.);
+            for c in &terms.classes {
+                let lambda = &self.matrix(c.second).lambda;
+                if c.coeff.nrows() == 20 && crate::simd::enabled() {
+                    let f0: [f64; 20] = std::array::from_fn(|i| (lambda[i] * x * c.rate).exp());
+                    let f1: [f64; 20] = std::array::from_fn(|i| f0[i] * lambda[i] * c.rate);
+                    let f2: [f64; 20] = std::array::from_fn(|i| f1[i] * lambda[i] * c.rate);
+                    let start = crate::simd::derivatives_fused_tiles(
+                        c.coeff.as_slice(),
+                        &f0,
+                        &f1,
+                        &f2,
+                        &c.scale,
+                        &mut p[..len],
+                        &mut d[..len],
+                        &mut h[..len],
+                    )?;
+                    for j in start..len {
+                        let col = c.coeff.column(j);
+                        let mut vp = 0.;
+                        let mut vd = 0.;
+                        let mut vh = 0.;
+                        for i in 0..20 {
+                            let cv = col[i];
+                            vp += cv * f0[i];
+                            vd += cv * f1[i];
+                            vh += cv * f2[i];
+                        }
+                        if !(vp > 0. && vp.is_finite()) {
+                            return None;
+                        }
+                        let w = c.scale[j];
+                        p[j] += w * vp;
+                        d[j] += w * vd;
+                        h[j] += w * vh;
                     }
-                    if !(vp > 0. && vp.is_finite()) {
-                        return None;
+                    continue;
+                }
+                let mut factor = lambda.map(|v| (v * x * c.rate).exp());
+                let mut valid = true;
+                class_dots(&c.coeff, &factor, |j, v| {
+                    valid &= v > 0. && v.is_finite();
+                    p[j] += c.scale[j] * v;
+                });
+                if !valid {
+                    return None;
+                }
+                for dest in [&mut d[..len], &mut h[..len]] {
+                    for (v, l) in factor.iter_mut().zip(lambda.iter()) {
+                        *v *= l * c.rate;
                     }
-                    let w = c.scale[j];
-                    p[j] += w * vp;
-                    d[j] += w * vd;
-                    h[j] += w * vh;
+                    class_dots(&c.coeff, &factor, |j, v| dest[j] += c.scale[j] * v);
                 }
-                continue;
             }
-            let mut factor = lambda.map(|v| (v * x * c.rate).exp());
-            let mut valid = true;
-            class_dots(&c.coeff, &factor, |j, v| {
-                valid &= v > 0. && v.is_finite();
-                p[j] += c.scale[j] * v;
-            });
-            if !valid {
-                return None;
+            let mut out = [0.; 3];
+            for (j, (_, w)) in self.data.columns.iter().enumerate() {
+                let g = d[j] / p[j];
+                let weight = *w as f64;
+                out[0] += weight * p[j].ln();
+                out[1] += weight * g;
+                out[2] += weight * (h[j] / p[j] - g * g);
             }
-            for dest in [&mut d, &mut h] {
-                for (v, l) in factor.iter_mut().zip(lambda.iter()) {
-                    *v *= l * c.rate;
-                }
-                class_dots(&c.coeff, &factor, |j, v| dest[j] += c.scale[j] * v);
-            }
-        }
-        let mut out = [0.; 3];
-        for (j, (_, w)) in self.data.columns.iter().enumerate() {
-            let g = d[j] / p[j];
-            let weight = *w as f64;
-            out[0] += weight * p[j].ln();
-            out[1] += weight * g;
-            out[2] += weight * (h[j] / p[j] - g * g);
-        }
-        out[0] += terms.offset;
-        out.iter().all(|v| v.is_finite()).then_some(out)
+            out[0] += terms.offset;
+            out.iter().all(|v| v.is_finite()).then_some(out)
+        })
     }
 
     fn score(&self, t: &Tree) -> f64 {
@@ -1404,8 +1614,9 @@ fn rank_nni(t: &Tree, b: &[Block]) -> Vec<Nni> {
     if edges.is_empty() {
         return Vec::new();
     }
+    let available = cache_budget_mib(2) as u128 * 1024 * 1024 / b[0].concurrent_starts as u128;
     let workers = ranking_workers(b, usize::MAX)
-        .min(((16 * 1024 * 1024) / cache_bytes(b).max(1)).max(1) as usize)
+        .min((available / cache_bytes(b).max(1)).max(1) as usize)
         .min(edges.len());
     let span = edges.len().div_ceil(workers);
     let run = |chunk: &[usize]| {
