@@ -4,7 +4,7 @@ All notable changes to phymlGUI are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [SemVer](https://semver.org/).
 
-## [2.2.0] — Unreleased
+## [2.2.0] — 2026-12-18
 
 ### Added
 - **PhyRust 0.18.0** built-in Rust phylogenetic engine (zero external DLL/MPI dependencies, AVX2/FMA acceleration, 3.2×–6.8× core speedup over baseline):

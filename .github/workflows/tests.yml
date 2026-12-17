@@ -47,5 +47,8 @@ jobs:
       - name: Fetch IQ-TREE, MUSCLE and build PhyML (Linux)
         if: runner.os == 'Linux' && steps.third-party.outputs.cache-hit != 'true'
         run: python scripts/fetch_third_party.py --platform linux --only iqtree,muscle,phyml --dest bin
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build PhyRust
+        run: python scripts/build_phyrust.py
       - name: Tests
         run: python -m pytest -q -rs

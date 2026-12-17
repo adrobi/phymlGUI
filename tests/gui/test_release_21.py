@@ -107,7 +107,7 @@ def test_update_check_is_opt_in(window, monkeypatch):
         finished = Signal()
 
         def readAll(self):
-            return b'{"tag_name":"v2.2.0"}'
+            return b'{"tag_name":"v2.3.0"}'
 
     reply = Reply()
 
@@ -123,4 +123,4 @@ def test_update_check_is_opt_in(window, monkeypatch):
     monkeypatch.setattr(main_window, 'QNetworkAccessManager', Network)
     window._check_release()
     reply.finished.emit()
-    assert 'v2.2.0' in window.status.currentMessage()
+    assert 'v2.3.0' in window.status.currentMessage()
