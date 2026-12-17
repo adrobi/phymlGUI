@@ -87,6 +87,9 @@ def _load_params(paths, config_arg):
         if overlay.get('engine') == 'raxml' and params.get('engine') != 'raxml':
             params.update(model='LG+G' if overlay.get('datatype', params.get('datatype')) == 'aa' else 'GTR+G',
                           support_method='bootstrap', use_mpi=False)
+        if overlay.get('engine') == 'phyrust' and params.get('engine') != 'phyrust':
+            params.update(model='LG' if overlay.get('datatype', params.get('datatype')) == 'aa' else 'JC69',
+                          support_method='0', use_mpi=False)
         params.update(overlay)
     return params
 

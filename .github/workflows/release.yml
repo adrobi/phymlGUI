@@ -67,6 +67,9 @@ jobs:
           python scripts/fetch_third_party.py --platform windows --dest bin
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build PhyRust
+        run: python scripts/build_phyrust.py
       - name: RAxML-NG parity run (Windows build)
         run: python packaging/raxml_parity.py run --exe bin/raxml-ng.exe --out parity-windows
       - uses: actions/upload-artifact@v4
@@ -102,6 +105,9 @@ jobs:
         run: python scripts/fetch_third_party.py --platform linux --dest bin
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build PhyRust
+        run: python scripts/build_phyrust.py
       - name: RAxML-NG parity run (official Linux build)
         run: python packaging/raxml_parity.py run --exe bin/raxml-ng --out parity-linux
       # tar keeps the executable bits that upload-artifact would drop

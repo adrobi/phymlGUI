@@ -1,0 +1,13 @@
+model=JC69
+taxa=1000
+lnL=-480484.1139478550
+time=46.420 seconds
+frequencies=[0.25, 0.25, 0.25, 0.25]
+rates=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+bootstrap=0
+k=1997
+AIC=964962.2278957099
+BIC=975127.1113367548
+starts=1
+start_lnL=[-480484.11394785496]
+search=SPR

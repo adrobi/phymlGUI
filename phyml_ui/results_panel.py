@@ -71,6 +71,43 @@ class ResultsPanel(QTabWidget):
         self.addTab(self.comparison, _t('compare_runs'))
         self.addTab(self.models, 'ModelFinder')
 
+        self.signal_tab = QWidget(self)
+        self.signal_tab.hide()
+        layout = QVBoxLayout(self.signal_tab)
+        description = QLabel(_t('signal_hint'))
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        self.signals = AnalysisTable(('edge', 'length', 'sCF', 'sDF1', 'sDF2',
+                                      'sCF_L', 'sDF1_L', 'sDF2_L',
+                                      'used', 'sampled', 'decisive', 'A', 'B', 'C', 'D'))
+        layout.addWidget(self.signals)
+
+        self.composition_tab, self.composition = self._make_diag_tab(
+            'comp_hint', ('taxon', 'sites', 'chi2', 'df', 'p_value', 'status'))
+        self.tests_tab, self.topology_tests = self._make_diag_tab(
+            'tests_hint', ('rank', 'lnL', 'deltaL', 'p_KH', 'p_SH', 'c_ELW'))
+        self.roots_tab, self.roots = self._make_diag_tab(
+            'roots_hint', ('edge', 'lnL', 'deltaL', 'root_prob', 'position', 'left_taxa', 'right_taxa'))
+
+    def _make_diag_tab(self, hint_key, keys):
+        tab = QWidget(self)
+        tab.hide()
+        lay = QVBoxLayout(tab)
+        hint = QLabel(_t(hint_key))
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        table = AnalysisTable(keys)
+        lay.addWidget(table)
+        return tab, table
+
+    def _sync_tab(self, tab, table, rows, label_key):
+        table.fill(rows)
+        index = self.indexOf(tab)
+        if rows and index < 0:
+            self.addTab(tab, _t(label_key))
+        elif not rows and index >= 0:
+            self.removeTab(index)
+
     def begin_run(self, files: list) -> None:
         """A run of files starts: empty log, a pending queue; a batch shows the queue."""
         self.show_stats(None)
@@ -106,14 +143,58 @@ class ResultsPanel(QTabWidget):
         self.stats_table.setRowCount(0)
         self.stats_file_label.setText('—')
         self.models.fill([])
+        signals = last.stats.get('signals', []) if last else []
+        self._sync_tab(self.signal_tab, self.signals, signals, 'signal_tab')
+        has_scfl = any('sCF_L' in r for r in signals)
+        for key in ('sCF_L', 'sDF1_L', 'sDF2_L'):
+            self.signals.setColumnHidden(self.signals.keys.index(key), not has_scfl)
+        self._sync_tab(self.composition_tab, self.composition,
+                       last.stats.get('composition', []) if last else [], 'comp_tab')
+        self._sync_tab(self.tests_tab, self.topology_tests,
+                       last.stats.get('topology_tests', []) if last else [], 'tests_tab')
+        self._sync_tab(self.roots_tab, self.roots,
+                       last.stats.get('roots', []) if last else [], 'roots_tab')
+        criterion = last.stats.get('criterion') if last else None
+        tab_name = 'PhyRust · ' + criterion if criterion else 'ModelFinder'
+        if last and last.stats.get('selection_basis') == 'full-search':
+            tab_name = 'PhyRust · ' + (criterion or _t('phyrust_by_part')) + ' · ' + _t('phyrust_full_search')
+        elif last and last.stats.get('selection_basis') == 'fixed-NJ':
+            tab_name = 'PhyRust · ' + (criterion or _t('phyrust_by_part')) + ' · ' + _t('phyrust_nj')
+        self.setTabText(self.indexOf(self.models), tab_name)
         if last:
             self.models.fill(last.stats.get('models', []))
             self.stats_file_label.setText(_t("stats_field_file") + ': ' + os.path.basename(last.file))
             fields = _STATS_FIELDS + [('sum_col_' + key, key) for key in ('k', 'AIC', 'AICc', 'BIC')
                                       if last.stats.get(key)]
+            if criterion in ('AIC', 'AICc', 'BIC'):
+                self.models.sortItems(self.models.keys.index(criterion))
+            if last.stats.get('starts'):
+                fields.extend([('phyrust_starts', 'starts'), ('phyrust_search', 'search'),
+                               ('phyrust_scores', 'start_lnL')])
+            if last.stats.get('guided') == 'true':
+                fields.extend([('phyrust_limit', 'max_starts'), ('phyrust_unique', 'unique_topologies'),
+                               ('phyrust_medoid', 'medoid_rank')])
+            if last.stats.get('mixture'):
+                fields.append(('phyrust_mixture', 'mixture'))
+            if last.stats.get('pinv'):
+                fields.append(('stats_field_pinv', 'pinv'))
+            if last.stats.get('freerate'):
+                fields.append(('phyrust_freerate', 'freerate'))
+            if last.stats.get('composition_failed') is not None and last.stats.get('composition_failed') != '':
+                fields.append(('phyrust_comp_failed', 'composition_failed'))
+            if last.stats.get('rooted') == 'true':
+                fields.extend([('phyrust_root_edge', 'root_edge'),
+                               ('phyrust_root_prob', 'root_prob')])
+            labels = {'partition': 'phyrust_part_result', 'partition_rate': 'phyrust_part_rate',
+                      'criterion': 'phyrust_criterion', 'gamma': 'stats_field_gamma',
+                      'freerate': 'phyrust_freerate', 'pinv': 'stats_field_pinv'}
+            if last.stats.get('model') == 'PARTITIONED':
+                fields.extend((labels[k.split('.')[0]], k) for k in sorted(last.stats)
+                              if '.' in k and k.split('.')[0] in labels)
             self.stats_table.setRowCount(len(fields))
             for i, (key, col) in enumerate(fields):
-                self.stats_table.setItem(i, 0, QTableWidgetItem(_t(key)))
+                label = _t(key) + (' · ' + col.split('.', 1)[1] if '.' in col else '')
+                self.stats_table.setItem(i, 0, QTableWidgetItem(label))
                 self.stats_table.setItem(i, 1, QTableWidgetItem((last.stats or {}).get(col) or 'n/a'))
 
     def show_rows(self, rows):

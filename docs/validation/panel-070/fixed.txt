@@ -1,0 +1,2 @@
+WAG+F+G4, left = 1-1600
+WAG+F+I+G4, right = 1601-3331

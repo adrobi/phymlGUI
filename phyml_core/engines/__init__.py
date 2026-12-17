@@ -5,5 +5,7 @@ from .base import Engine
 from .iqtree import IqTree
 from .phyml import PhyML
 from .raxml import Raxml
+from .phyrust import PhyRust
 
-ENGINES: Dict[str, Engine] = {'phyml': PhyML(), 'iqtree': IqTree(), 'raxml': Raxml()}
+ENGINES: Dict[str, Engine] = {'phyml': PhyML(), 'iqtree': IqTree(), 'raxml': Raxml(),
+                              'phyrust': PhyRust()}

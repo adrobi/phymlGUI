@@ -84,7 +84,9 @@ class PhyMLApp(QWidget):
                 payload = json.loads(bytes(reply.readAll()))
                 tag = payload.get('tag_name', '') if isinstance(payload, dict) else ''
                 if isinstance(tag, str) and re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+', tag):
-                    if tuple(map(int, tag[1:].split('.'))) > tuple(map(int, __version__.split('.'))):
+                    stable = tuple(map(int, tag[1:].split('.')))
+                    current = tuple(map(int, __version__.split('-')[0].split('.')))
+                    if stable > current or (stable == current and '-' in __version__):
                         self.status.showMessage(_t('update_available').format(tag), 30000)
                         self.update_package = updates.package(payload)
                         if self.update_package:
@@ -132,6 +134,7 @@ class PhyMLApp(QWidget):
         self.muscle_path_input = QLineEdit()
         self.iqtree_path_input = QLineEdit()
         self.raxml_path_input = QLineEdit()
+        self.phyrust_path_input = QLineEdit()
 
         middle = QWidget()
         v = QVBoxLayout(middle)
@@ -284,6 +287,7 @@ class PhyMLApp(QWidget):
         return {
             "engine": self.engine_setting,
             "raxml_path": self.raxml_path_input.text(),
+            "phyrust_path": self.phyrust_path_input.text(),
             "check_updates": self.check_updates,
             "tree_layout": self.tree_view.layout,
             "iqtree_path": self.iqtree_path_input.text(),
@@ -318,6 +322,7 @@ class PhyMLApp(QWidget):
         self.engine_setting = config["engine"]
         self.check_updates = config.get('check_updates', False)
         self.raxml_path_input.setText(config.get('raxml_path', ''))
+        self.phyrust_path_input.setText(config.get('phyrust_path', ''))
         set_combo_by_data(self.tree_view.layout_combo, config.get('tree_layout', 'rect'))
         self.iqtree_path_input.setText(config["iqtree_path"])
         self.phyml_path_input.setText(config["phyml_path"])
@@ -483,7 +488,7 @@ class PhyMLApp(QWidget):
         config the run was started with, not what the form shows now."""
         config = self._run_config if isinstance(self._run_config, dict) else self.get_current_config()
         engine = self.engines.get(config.get('engine'))
-        if engine and engine.key in ('iqtree', 'raxml'):
+        if engine and engine.key in ('iqtree', 'raxml', 'phyrust'):
             config, _ = engine.normalize(config)
         if config.get('engine') == 'iqtree':
             config['use_mpi'] = False
@@ -527,6 +532,9 @@ class PhyMLApp(QWidget):
 
     def _display_tree(self, tree, params):
         self.tree_view.load_tree(tree)
+        entry = next((f for f in self._summary_files if f.tree == tree), None)
+        if entry and entry.stats.get('signals'):
+            self.tree_view.set_conflicts(entry.stats['signals'])
         support = params.get('support_method')
         if params.get('engine') == 'raxml' and params.get('raxml_metric') == 'tbe':
             scale = 'fraction'

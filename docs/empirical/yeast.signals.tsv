@@ -1,0 +1,6 @@
+edge	length	sCF	sDF1	sDF2	used	sampled	decisive	A	B	C	D
+4	0.1440206156	37.81274	28.65600	33.53126	5	5	65549	Sklu	Calb	Scas	Scer,Spar,Smik,Skud,Sbay
+8	0.0340855598	53.57520	20.44920	25.97560	5	5	30765	Scer	Spar	Smik	Skud,Sbay,Scas,Sklu,Calb
+11	0.2487152374	64.37738	18.28283	17.33979	8	8	101457	Scas	Sklu,Calb	Sbay	Scer,Spar,Smik,Skud
+12	0.0395234683	42.55787	28.87591	28.56623	8	8	59615	Smik	Scer,Spar	Skud	Sbay,Scas,Sklu,Calb
+13	0.0342224672	35.73756	37.08229	27.18015	9	9	73180	Sbay	Scas,Sklu,Calb	Skud	Scer,Spar,Smik

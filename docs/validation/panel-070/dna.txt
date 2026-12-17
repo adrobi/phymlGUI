@@ -1,0 +1,2 @@
+AUTO-AICc, first = 1-855\3, 2-855\3
+TN93+F+I+G4, third = 3-855\3

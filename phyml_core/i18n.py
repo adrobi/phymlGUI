@@ -7,9 +7,20 @@ from .utils import resource_path
 
 def detect_language():
     try:
-        lang, _ = locale.getdefaultlocale()
-        if lang and lang.startswith('ru'):
+        for var in ('LC_ALL', 'LC_MESSAGES', 'LANG', 'LANGUAGE'):
+            val = os.environ.get(var, '')
+            if val:
+                if val.lower().startswith('ru'):
+                    return 'ru'
+                break
+        lang, _ = locale.getlocale()
+        if lang and lang.lower().startswith('ru'):
             return 'ru'
+        if os.name == 'nt':
+            import ctypes
+            # Primary language ID 0x19 is LANG_RUSSIAN.
+            if (ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF) == 0x19:
+                return 'ru'
     except Exception:
         pass
     return 'en'

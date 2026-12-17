@@ -65,9 +65,9 @@ def test_shared_axes_fraction():
 def test_update_verification(tmp_path):
     data = b'package'
     digest = hashlib.sha256(data).hexdigest()
-    filename = 'phymlGUI-2.2.0-' + ('windows-x64.zip' if os.name == 'nt' else 'x86_64.AppImage')
-    url = 'https://github.com/adrobi/phymlGUI/releases/download/v2.2.0/' + filename
-    payload = dict(tag_name='v2.2.0', assets=[dict(browser_download_url=url, digest='sha256:' + digest)])
+    filename = 'phymlGUI-2.3.0-' + ('windows-x64.zip' if os.name == 'nt' else 'x86_64.AppImage')
+    url = 'https://github.com/adrobi/phymlGUI/releases/download/v2.3.0/' + filename
+    payload = dict(tag_name='v2.3.0', assets=[dict(browser_download_url=url, digest='sha256:' + digest)])
     assert package(payload) == (filename, url, digest)
     payload['assets'][0]['browser_download_url'] += '.other'
     assert package(payload) is None

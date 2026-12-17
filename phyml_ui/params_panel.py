@@ -1,7 +1,7 @@
 from typing import Optional
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
-                             QComboBox, QLineEdit, QCheckBox, QGroupBox, QLabel)
+                             QComboBox, QLineEdit, QCheckBox, QGroupBox, QLabel, QFileDialog, QPushButton)
 from PySide6.QtCore import Signal
 
 from phyml_core.engines.base import Engine
@@ -85,6 +85,42 @@ class ParamsPanel(QWidget):
         self.raxml_box.hide()
         pv.addWidget(self.raxml_box)
 
+        self.pr_box = QGroupBox('PhyRust')
+        pr_form = QFormLayout(self.pr_box)
+        self.pr_search = QComboBox()
+        self.pr_search.addItem('NNI', 'NNI')
+        self.pr_search.addItem('NNI + SPR', 'SPR')
+        self.pr_search.addItem(_t('phyrust_guided'), 'GUIDED')
+        self.cb_model.currentIndexChanged.connect(self._guided_available)
+        self.pr_starts = QComboBox()
+        for i in range(1, 17):
+            self.pr_starts.addItem(str(i), str(i))
+        pr_form.addRow(_t('phyrust_search'), self.pr_search)
+        pr_form.addRow(_t('phyrust_starts'), self.pr_starts)
+        for combo in (self.pr_search, self.pr_starts):
+            combo.currentIndexChanged.connect(self._field_changed)
+        self.pr_file = QLineEdit()
+        self.pr_file.setPlaceholderText(_t('phyrust_parts'))
+        self.pr_file.textChanged.connect(self._field_changed)
+        browse = QPushButton('…')
+        browse.clicked.connect(self._pick_partitions)
+        self.pr_row = QWidget()
+        layout = QHBoxLayout(self.pr_row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.pr_file)
+        layout.addWidget(browse)
+        pr_form.addRow(self.pr_row)
+        self.pr_row.hide()
+        self.pr_proportional = QCheckBox(_t('phyrust_proportional'))
+        self.pr_proportional.toggled.connect(self._field_changed)
+        pr_form.addRow(self.pr_proportional)
+        self.pr_proportional.hide()
+        self.pr_scfl = QCheckBox(_t('phyrust_scfl'))
+        self.pr_scfl.toggled.connect(self._field_changed)
+        pr_form.addRow(self.pr_scfl)
+        self.cb_model.currentIndexChanged.connect(self._toggle_phyrust_partition_controls)
+        self.pr_box.hide()
+        pv.addWidget(self.pr_box)
         gb_evo = QGroupBox(_t("tab_evo"))
         form_model = QFormLayout(gb_evo)
         self.cb_freq = QComboBox()
@@ -132,7 +168,9 @@ class ParamsPanel(QWidget):
         self._engine = engine
         self._quiet += 1
         try:
-            phy = engine.key not in ('iqtree', 'raxml')
+            phy = engine.key == 'phyml'
+            self.pr_box.setVisible(engine.key == 'phyrust')
+            self.cb_datatype.setEnabled(True)
             self.raxml_box.setVisible(engine.key == 'raxml')
             for group in self.phyml_groups:
                 group.setVisible(phy)
@@ -150,6 +188,10 @@ class ParamsPanel(QWidget):
             elif engine.key == 'iqtree':
                 self.cb_support_method.addItem('SH-aLRT (1000)', '-4')
                 self.cb_support_method.addItem('SH-aLRT (1000) + UFBoot', 'both')
+            elif engine.key == 'phyrust':
+                self.cb_support_method.addItem(_t('supp_tbe'), 'tbe')
+                self.cb_support_method.addItem('SH-aLRT (1000)', 'sh-alrt')
+                self.cb_support_method.addItem(_t('supp_abayes'), 'abayes')
             self.cb_support_method.addItem(_t('supp_none'), '0')
             set_combo_by_data(self.cb_support_method, old)
             self._refill_models()
@@ -169,6 +211,13 @@ class ParamsPanel(QWidget):
         p['parsimony'] = self.chk_parsimony.isChecked()
         if self._engine and self._engine.key == 'raxml':
             p.update({k: w.currentData() if isinstance(w, QComboBox) else w.text() for k, w in self.rx.items()})
+        if self._engine and self._engine.key == 'phyrust':
+            if p['model'] == 'PARTITIONED':
+                p['phyrust_partitions'] = self.pr_file.text().strip()
+                p['phyrust_proportional'] = self.pr_proportional.isChecked()
+            p.update(phyrust_search=self.pr_search.currentData(),
+                     phyrust_starts=self.pr_starts.currentData(),
+                     phyrust_scfl=self.pr_scfl.isChecked())
         return p
 
     def set_params(self, params: dict) -> None:
@@ -187,6 +236,15 @@ class ParamsPanel(QWidget):
             for key in ('bootstrap_replicates', 'mpi_np', *_TEXTS):
                 if key in params:
                     self._edit(key).setText(params[key])
+            if 'phyrust_partitions' in params or params.get('model') == 'PARTITIONED':
+                self.pr_file.setText(params.get('phyrust_partitions', ''))
+            if 'phyrust_proportional' in params:
+                self.pr_proportional.setChecked(bool(params['phyrust_proportional']))
+            if 'phyrust_scfl' in params:
+                self.pr_scfl.setChecked(bool(params['phyrust_scfl']))
+            for key, combo in [('phyrust_starts', self.pr_starts), ('phyrust_search', self.pr_search)]:
+                if key in params:
+                    set_combo_by_data(combo, str(params[key]))
             for key, widget in self.rx.items():
                 if key in params:
                     if isinstance(widget, QComboBox):
@@ -203,6 +261,27 @@ class ParamsPanel(QWidget):
         self.changed.emit()
 
     # ---------- internals ----------
+
+    def _toggle_phyrust_partition_controls(self):
+        is_part = self.cb_model.currentData() == 'PARTITIONED'
+        self.pr_row.setVisible(is_part)
+        self.pr_proportional.setVisible(is_part)
+
+    def _guided_available(self):
+        model = self.cb_model.currentData()
+        if not model:
+            return
+        enabled = (self.cb_datatype.currentData() == 'aa' and model != 'PARTITIONED'
+                   and not model.startswith('AUTO-'))
+        index = self.pr_search.findData('GUIDED')
+        self.pr_search.model().item(index).setEnabled(enabled)
+        if not enabled and self.pr_search.currentIndex() == index:
+            self.pr_search.setCurrentIndex(self.pr_search.findData('SPR'))
+
+    def _pick_partitions(self):
+        path, _ = QFileDialog.getOpenFileName(self, _t('phyrust_parts'), self.pr_file.text())
+        if path:
+            self.pr_file.setText(path)
 
     def _combo(self, key):
         return getattr(self, 'cb_' + key)
@@ -225,7 +304,7 @@ class ParamsPanel(QWidget):
         self._field_changed()
 
     def _toggle_bootstrap_input(self):
-        is_bootstrap = self.cb_support_method.currentData() in ("bootstrap", "both")
+        is_bootstrap = self.cb_support_method.currentData() in ("bootstrap", "both", "tbe")
         self.le_bootstrap_replicates.setEnabled(is_bootstrap)
         self.rx['raxml_metric'].setEnabled(is_bootstrap)
         self.rx['raxml_count'].setEnabled(self.rx['raxml_start'].currentData() != 'auto')

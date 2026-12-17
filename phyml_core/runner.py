@@ -208,10 +208,18 @@ class PipelineRunner:
         if all(len(rec.seq) == 0 for rec in records):   # headers only
             raise _FileFailed(_t('err_crit').format(_t('err_empty')))
         aligned = alignment.is_aligned(records)
+        if not aligned and engine.key == 'phyrust' and self._params.get('model') == 'PARTITIONED':
+            raise _FileFailed(_t('phyrust_aligned'))
         target = fasta if aligned else alignment.aligned_path(fasta)
         phylip = alignment.phylip_path(target)
         outputs = engine.outputs(phylip)
         existing = [phylip, outputs.tree, outputs.stats, outputs.boot_trees, outputs.log]
+        if engine.key == 'phyrust':
+            existing.extend(phylip + '.phyrust.' + suffix for suffix in
+                            ('composition.tsv', 'tests.tsv', 'roots.tsv'))
+            if self._params.get('phyrust_search') == 'GUIDED':
+                existing.extend(phylip + '.phyrust.' + suffix for suffix in
+                                ('ensemble.tsv', 'ensemble.nwk', 'medoid.nwk'))
         if engine.key == 'raxml':
             existing.extend([phylip + '.raxml.support', phylip + '.raxml.supportTBE'])
         if not aligned:
@@ -230,7 +238,7 @@ class PipelineRunner:
             raise _Cancelled('cancel_analysis')
         self._log('system', _t('cleaning'))
         phylip = alignment.phylip_path(source)
-        self._convert(records, phylip)
+        self._convert(records, phylip, encoding='utf-8' if engine.key == 'phyrust' else None)
         self._log('success', _t('conv_success').format(phylip))
         return self._analyse(engine, phylip)
 
@@ -250,10 +258,10 @@ class PipelineRunner:
         self._log('success', _t('align_success').format(aligned))
         return aligned
 
-    def _convert(self, records, phylip: str) -> None:
+    def _convert(self, records, phylip: str, encoding: Optional[str] = None) -> None:
         collide = bool(alignment.find_collisions([rec.id for rec in records]))
         try:
-            alignment.write_phylip(records, phylip)
+            alignment.write_phylip(records, phylip, encoding=encoding)
         except AlignmentError as e:   # the collision message is complete as it is
             raise _FileFailed(str(e) if collide else _t('err_conv').format(e)) from e
         except Exception as e:   # Biopython refusing the records, a write error
@@ -287,6 +295,10 @@ class PipelineRunner:
         stats = {key: parsed.get(key, '') for key in STAT_KEYS}
         self._log('success', _t('stats_summary').format(*(stats[k] or 'n/a' for k in STAT_KEYS)))
         stats.update({k: parsed[k] for k in ('AIC', 'AICc', 'BIC', 'k', 'models') if parsed.get(k)})
+        if engine.key == 'phyrust':
+            if parsed.get('model') == 'PARTITIONED':
+                stats.update({k: v for k, v in parsed.items() if k.startswith(('partition.', 'partition_rate.', 'parameters.', 'frequencies.', 'pinv.', 'gamma.', 'freerate.', 'criterion.'))})
+            stats.update({k: parsed[k] for k in ('pinv', 'freerate', 'support_method', 'composition_failed', 'composition', 'topology_tests', 'rooted', 'root_edge', 'root_prob', 'root_position', 'roots', 'signals', 'starts', 'search', 'start_lnL', 'criterion', 'selection_basis', 'frequencies', 'guided', 'max_starts', 'unique_topologies', 'medoid_rank', 'mixture') if k in parsed})
         return tree, stats
 
     def _execute(self, argv: List[str], cancel_key: str, show_output: bool) -> int:

@@ -1,0 +1,2 @@
+AUTO-AICc, left = 1-140
+AUTO-BIC, right = 141-285

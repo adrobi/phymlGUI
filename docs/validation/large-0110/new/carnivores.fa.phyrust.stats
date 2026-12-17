@@ -1,0 +1,14 @@
+model=JC69
+taxa=62
+lnL=-254189.1635334772
+time=5.327 seconds
+frequencies=[0.25, 0.25, 0.25, 0.25]
+rates=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+bootstrap=0
+k=121
+AIC=508620.32706695446
+BIC=509502.8611344816
+starts=1
+start_lnL=[-254189.16353347723]
+search=NNI
+AICc=508623.07425221545
