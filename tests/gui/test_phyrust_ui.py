@@ -316,3 +316,45 @@ def test_partition_merge_and_gcf_gui_controls(window, tmp_path):
     sig = window.result_tabs.signals
     assert not sig.isColumnHidden(sig.keys.index('gCF'))
     assert not sig.isColumnHidden(sig.keys.index('gN'))
+
+
+def test_partition_dialog_presets_and_validation(window, qtbot):
+    from phyml_ui.partition_dialog import (
+        PartitionDialog, expand_ranges, format_partition_rows,
+        parse_partition_text, validate_partition_rows,
+    )
+
+    assert expand_ranges('1-9\\3') == [1, 4, 7]
+    dlg = PartitionDialog('', 'nt', 90, window)
+    qtbot.addWidget(dlg)
+    dlg._preset_codons3()
+    rows = dlg.rows()
+    assert len(rows) == 3
+    assert rows[0][1:] == ('codon1', '1-90\\3')
+    assert rows[2][1:] == ('codon3', '3-90\\3')
+    ok, msg = validate_partition_rows(rows, 90)
+    assert ok and '90 sites' in msg
+    assert dlg.btn_save.isEnabled()
+
+    # Round-trip text serialization and overlap rejection.
+    text = format_partition_rows(rows)
+    assert parse_partition_text(text) == rows
+    ok_bad, err = validate_partition_rows([('JC69', 'a', '1-10'), ('JC69', 'b', '5-15')], 20)
+    assert not ok_bad and 'overlaps' in err
+
+    # Verify ASR checkbox and p_AU column in Topology tests tab.
+    from phyml_core.engines import ENGINES
+    from phyml_core.runner import FileResult
+    window.params.set_engine(ENGINES['phyrust'])
+    window.params.set_params(dict(datatype='nt', model='GTR+G4', phyrust_asr=True))
+    assert window.params.params()['phyrust_asr'] is True
+    fake = FileResult(
+        file='demo.fa', status='ok', tree='',
+        stats={
+            'asr_nodes': '3',
+            'topology_tests': [dict(rank=1, lnL=-100.0, deltaL=0.0, p_KH=0.9, p_SH=0.95, p_AU=0.97, c_ELW=0.92)],
+        },
+    )
+    window.result_tabs.show_stats(fake)
+    assert 'p_AU' in window.result_tabs.topology_tests.keys
+    assert window.result_tabs.topology_tests.rowCount() == 1

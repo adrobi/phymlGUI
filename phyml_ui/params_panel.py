@@ -104,11 +104,14 @@ class ParamsPanel(QWidget):
         self.pr_file.textChanged.connect(self._field_changed)
         browse = QPushButton('…')
         browse.clicked.connect(self._pick_partitions)
+        edit_btn = QPushButton(_t('phyrust_parts_edit'))
+        edit_btn.clicked.connect(self._edit_partitions)
         self.pr_row = QWidget()
         layout = QHBoxLayout(self.pr_row)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.pr_file)
         layout.addWidget(browse)
+        layout.addWidget(edit_btn)
         pr_form.addRow(self.pr_row)
         self.pr_row.hide()
         self.pr_proportional = QCheckBox(_t('phyrust_proportional'))
@@ -126,6 +129,9 @@ class ParamsPanel(QWidget):
         self.pr_scfl = QCheckBox(_t('phyrust_scfl'))
         self.pr_scfl.toggled.connect(self._field_changed)
         pr_form.addRow(self.pr_scfl)
+        self.pr_asr = QCheckBox(_t('phyrust_asr'))
+        self.pr_asr.toggled.connect(self._field_changed)
+        pr_form.addRow(self.pr_asr)
         self.cb_model.currentIndexChanged.connect(self._toggle_phyrust_partition_controls)
         self.pr_box.hide()
         pv.addWidget(self.pr_box)
@@ -227,7 +233,8 @@ class ParamsPanel(QWidget):
                 p['phyrust_gcf'] = self.pr_gcf.isChecked()
             p.update(phyrust_search=self.pr_search.currentData(),
                      phyrust_starts=self.pr_starts.currentData(),
-                     phyrust_scfl=self.pr_scfl.isChecked())
+                     phyrust_scfl=self.pr_scfl.isChecked(),
+                     phyrust_asr=self.pr_asr.isChecked())
         return p
 
     def set_params(self, params: dict) -> None:
@@ -256,6 +263,8 @@ class ParamsPanel(QWidget):
                 self.pr_gcf.setChecked(bool(params['phyrust_gcf']))
             if 'phyrust_scfl' in params:
                 self.pr_scfl.setChecked(bool(params['phyrust_scfl']))
+            if 'phyrust_asr' in params:
+                self.pr_asr.setChecked(bool(params['phyrust_asr']))
             for key, combo in [('phyrust_starts', self.pr_starts), ('phyrust_search', self.pr_search)]:
                 if key in params:
                     set_combo_by_data(combo, str(params[key]))
@@ -298,6 +307,12 @@ class ParamsPanel(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, _t('phyrust_parts'), self.pr_file.text())
         if path:
             self.pr_file.setText(path)
+
+    def _edit_partitions(self):
+        from phyml_ui.partition_dialog import PartitionDialog
+        dlg = PartitionDialog(self.pr_file.text().strip(), self.cb_datatype.currentData() or 'nt', 0, self)
+        if dlg.exec() and dlg.saved_path:
+            self.pr_file.setText(dlg.saved_path)
 
     def _combo(self, key):
         return getattr(self, 'cb_' + key)

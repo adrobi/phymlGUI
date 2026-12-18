@@ -87,7 +87,7 @@ class ResultsPanel(QTabWidget):
         self.composition_tab, self.composition = self._make_diag_tab(
             'comp_hint', ('taxon', 'sites', 'chi2', 'df', 'p_value', 'status'))
         self.tests_tab, self.topology_tests = self._make_diag_tab(
-            'tests_hint', ('rank', 'lnL', 'deltaL', 'p_KH', 'p_SH', 'c_ELW'))
+            'tests_hint', ('rank', 'lnL', 'deltaL', 'p_KH', 'p_SH', 'p_AU', 'c_ELW'))
         self.roots_tab, self.roots = self._make_diag_tab(
             'roots_hint', ('edge', 'lnL', 'deltaL', 'root_prob', 'position', 'left_taxa', 'right_taxa'))
         self.roots.cellClicked.connect(self._emit_root_selected)
@@ -200,6 +200,8 @@ class ResultsPanel(QTabWidget):
                 fields.append(('phyrust_merged_parts', 'merged_partitions'))
             if last.stats.get('gcf_loci'):
                 fields.append(('phyrust_gcf_loci', 'gcf_loci'))
+            if last.stats.get('asr_nodes'):
+                fields.append(('phyrust_asr_nodes', 'asr_nodes'))
             if last.stats.get('pinv'):
                 fields.append(('stats_field_pinv', 'pinv'))
             if last.stats.get('freerate'):
