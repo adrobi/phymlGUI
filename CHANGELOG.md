@@ -4,6 +4,22 @@ All notable changes to phymlGUI are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [SemVer](https://semver.org/).
 
+## [2.3.0] — Unreleased
+
+### Added
+- **Extended fast ModelFinder (`AUTO-FULL`, `AUTO-FULL-BIC`, `AUTO-FULL-AIC`, `AUTO-FULL-AICc`)**: two-stage guide-tree screening across all 9 empirical protein matrices / 6 DNA models, FreeRate (`+R2..+R4`), and site-heterogeneous profile mixtures (`+C10`, `+C20`), followed by full ML tree search on the winning model.
+- **`+C60` empirical profile mixture** (Quang, Gascuel & Lartillot, 2008; 60 AA frequency profiles) and **EM mixture weight optimization (`+W`)** for `+C10+W`, `+C20+W`, `+C60+W`, and `LGWAG+W` (cross-verified against IQ-TREE 2 `LG+FMIX{C60pi1..60}` to `< 2e-3` lnL).
+- **Built-in alignment trimming** (`phyml_core/trimming.py`) integrated into `AlignmentDialog` with `gappy`, `smart-gap` (ClipKIT-style parsimony-informative preservation), and `strict` modes, live removed-column highlighting, gap statistics, and one-click "Save trimmed & use".
+- **Interactive diagnostic links to `TreeViewerWidget`**: `sCF ↔ sCF_L` conflict overlay switcher, red bold leaf highlighting for $\chi^2$ composition-failed taxa, and clickable `ML Rooting` candidate rows that reroot the displayed tree directly on the selected split with posterior root probability annotation.
+- **Native ARM64 NEON SIMD protein kernels** (`phyrust/src/simd.rs`) for Apple Silicon and ARM64 Linux with `PHYRUST_PORTABLE=1` fallback.
+
+### Changed
+- **DNA ML core acceleration** (`phyrust/src/ml.rs`): contiguous `FlatDna` layout, flat adjacency, zero-copy `Arc<Profile>` cache, 16-entry leaf transition LUTs, fused 2-child pruning, and Euler-DFS branch sweeps (1.88× speedup on 127k-site `yeast`, 2.01× on `anolis` under `GTR+G4 SPR`).
+- **$O(n)$ `UNREST` ML rooting and rooted branch sweeps** (`phyrust/src/unrest.rs`): postorder+preorder directional message passing for all $2n-3$ candidate roots and upper/lower message passing for all $2n-2$ rooted branches (8.5× end-to-end speedup on `anolis` `UNREST+G4`, `< 1e-11` exactness vs brute-force pruning).
+
+### Fixed
+- Corrected `aBayes` branch support scale (`fraction`) in `MainWindow` when loading PhyRust trees.
+
 ## [2.2.0] — 2026-12-18
 
 ### Added
