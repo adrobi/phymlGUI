@@ -20,17 +20,19 @@ class PhyRust(Engine):
     label_key = 'engine_phyrust'
 
     def models(self, datatype):
+        auto = ['AUTO-FULL', 'AUTO-FULL-AIC', 'AUTO-FULL-AICc',
+                'AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
         if datatype == 'aa':
             standard = [base + freq + suffix for base in _AA_BASES
                         for freq in ('', '+F') for suffix in _RATE_SUFFIXES]
             mixtures = [base + mix + suffix for base in _AA_BASES if base != 'LGWAG'
                         for mix in ('+C10', '+C20') for suffix in _RATE_SUFFIXES]
-            return standard + mixtures + ['AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
+            return standard + mixtures + auto
         if datatype != 'nt':
             return []
         standard = [base + suffix for base in _NT_BASES for suffix in _RATE_SUFFIXES]
         unrest = ['UNREST' + suffix for suffix in _UNREST_SUFFIXES]
-        return standard + unrest + ['AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
+        return standard + unrest + auto
 
     def executable(self, params, paths):
         return paths.find_tool(params.get('phyrust_path', ''), (exe_name('phyrust'),))
@@ -78,7 +80,9 @@ class PhyRust(Engine):
                '--search', 'SPR' if search == 'GUIDED' else search]
         if search == 'GUIDED':
             cmd.append('--guided')
-        if params.get('datatype') == 'aa' or params.get('model') == 'PARTITIONED':
+        if (params.get('datatype') == 'aa'
+                or params.get('model') == 'PARTITIONED'
+                or param_text(params, 'model', '').startswith('AUTO-FULL')):
             cmd.extend(['--datatype', params.get('datatype', 'nt')])
         if params.get('model') == 'PARTITIONED':
             cmd.extend(['--partitions',

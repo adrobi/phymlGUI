@@ -487,3 +487,47 @@ def test_phase3_unrest_ml_rooting_verified_by_scipy(tmp_path):
         assert float(stats['lnL']) == pytest.approx(scipy_lnl, abs=1e-5), (
             f'{model}: PhyRust={stats["lnL"]} vs SciPy={scipy_lnl}'
         )
+
+
+def test_auto_full_model_selection_aa_and_nt(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    aa_src = tmp_path / 'aa_auto_full.fa'
+    aa_src.write_text(
+        '>a\nARNDCQEGHILKMFPSTWYVARNDCQEGHILKMFPSTWYV\n'
+        '>b\nVRNDCQEGHILKMFPSTWYVARNDCQEGHILKMFPSTWYV\n'
+        '>c\nGYNDCQEGHILKMFPSTWYVLKMFPSTWYVARNDCQEGHI\n'
+        '>d\nYYNDCQEGHILKMFPSTWYVLKMFPSTWYVARNDCQEGHL\n'
+    )
+    params = dict(datatype='aa', model='AUTO-FULL', support_method='abayes', mpi_np='2')
+    assert not engine.validate(params, paths)
+    subprocess.run(engine.command(exe, str(aa_src), params), check=True)
+    stats = engine.parse_stats(engine.outputs(str(aa_src)))
+    assert stats['selection_basis'] == 'guide-tree'
+    assert stats['criterion'] == 'BIC'
+    assert not stats['model'].startswith('AUTO-')
+    models = {r['model'] for r in stats['models']}
+    assert len(models) >= 25
+    assert {'Q.PFAM+G4', 'MTREV+G4', 'CPREV+G4'} <= models
+    assert any('+C10' in m for m in models) and any('+C20' in m for m in models)
+    assert any('+R3' in m for m in models)
+
+    dna_src = tmp_path / 'dna_auto_full.fa'
+    dna_src.write_text(
+        '>a\nACGTACGTACGTAAAACCCCGGGGTTTTACGTACGT\n'
+        '>b\nACGTACGTACGTAAAACCCCGGGGTTTCACGTACGT\n'
+        '>c\nTGCAACGTACGTGGGGCCCCAAAATTTTACGTACGA\n'
+        '>d\nTGCAACGTACGTGGGGCCCCAAAATTTCACGTACGA\n'
+    )
+    dna_params = dict(datatype='nt', model='AUTO-FULL-AIC', support_method='0', mpi_np='2')
+    assert not engine.validate(dna_params, paths)
+    subprocess.run(engine.command(exe, str(dna_src), dna_params), check=True)
+    dna_stats = engine.parse_stats(engine.outputs(str(dna_src)))
+    assert dna_stats['selection_basis'] == 'guide-tree'
+    assert dna_stats['criterion'] == 'AIC'
+    assert len(dna_stats['models']) == 30
+    assert any('+R2' in r['model'] for r in dna_stats['models'])

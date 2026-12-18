@@ -158,6 +158,8 @@ class ResultsPanel(QTabWidget):
         tab_name = 'PhyRust · ' + criterion if criterion else 'ModelFinder'
         if last and last.stats.get('selection_basis') == 'full-search':
             tab_name = 'PhyRust · ' + (criterion or _t('phyrust_by_part')) + ' · ' + _t('phyrust_full_search')
+        elif last and last.stats.get('selection_basis') == 'guide-tree':
+            tab_name = 'PhyRust · ' + (criterion or _t('phyrust_by_part')) + ' · ' + _t('phyrust_guide_tree')
         elif last and last.stats.get('selection_basis') == 'fixed-NJ':
             tab_name = 'PhyRust · ' + (criterion or _t('phyrust_by_part')) + ' · ' + _t('phyrust_nj')
         self.setTabText(self.indexOf(self.models), tab_name)

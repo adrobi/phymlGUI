@@ -122,8 +122,19 @@ pub fn canonical(name: &str) -> Result<String, String> {
     }
     Ok(model)
 }
+fn auto_criterion(s: &str) -> Option<(bool, &'static str)> {
+    match s {
+        "AUTO-BIC" => Some((false, "BIC")),
+        "AUTO-AIC" => Some((false, "AIC")),
+        "AUTO-AICc" => Some((false, "AICc")),
+        "AUTO-FULL" | "AUTO-FULL-BIC" => Some((true, "BIC")),
+        "AUTO-FULL-AIC" => Some((true, "AIC")),
+        "AUTO-FULL-AICc" => Some((true, "AICc")),
+        _ => None,
+    }
+}
 fn automatic(s: &str) -> bool {
-    matches!(s, "AUTO-BIC" | "AUTO-AIC" | "AUTO-AICc")
+    auto_criterion(s).is_some()
 }
 fn parameters(model: &str) -> usize {
     let base = model.split('+').next().unwrap();
@@ -164,6 +175,8 @@ fn parse(text: &str, n: usize) -> Result<Vec<Part>, String> {
         let mut model = canonical(&model.trim().to_uppercase())?;
         if model == "AUTO-AICC" {
             model = "AUTO-AICc".into();
+        } else if model == "AUTO-FULL-AICC" {
+            model = "AUTO-FULL-AICc".into();
         }
         let name = name.trim();
         let base = model.split('+').next().unwrap();
@@ -2629,6 +2642,230 @@ fn outer_width(jobs: usize, bytes: u128) -> usize {
     jobs.min(threads).min(budget).max(1)
 }
 
+/// Build a fast NJ+NNI guide tree under a standard baseline model (`LG+G4` or `GTR+G4`).
+fn build_guide_tree(a: &Alignment, aa: bool) -> Tree {
+    let data = a.patterns(0);
+    let mut tree = data.start_states(if aa { 20 } else { 4 });
+    let mut base = Block::new(if aa { "LG+G4" } else { "GTR+G4" }, data);
+    for pass in 0..3 {
+        base.update(&tree);
+        let mut score = sweep(&mut tree, std::slice::from_ref(&base));
+        if let Some(better) = nni(&tree, std::slice::from_ref(&base), &mut score) {
+            tree = better;
+        } else if pass > 0 {
+            break;
+        }
+    }
+    sweep(&mut tree, std::slice::from_ref(&base));
+    tree
+}
+
+/// Evaluate a single candidate model on a fixed guide tree topology (optimizing
+/// model parameters and branch lengths, like IQ-TREE ModelFinder).
+fn eval_on_guide(guide: &Tree, model_name: &str, data: &Patterns) -> Result<f64, String> {
+    let mut block = Block::new(model_name, data.clone());
+    let mut tree = guide.clone();
+    let has_opt_params = block.alpha.is_some()
+        || block.freerate.is_some()
+        || block.pinv.is_some()
+        || !block.groups.is_empty();
+    let rounds = if has_opt_params { 2 } else { 1 };
+    for _ in 0..rounds {
+        block.update(&tree);
+        sweep(&mut tree, std::slice::from_ref(&block));
+    }
+    if block.alpha.is_some() && block.pinv.is_some() {
+        refine_rates(&mut tree, std::slice::from_mut(&mut block));
+    }
+    let score = block.score(&tree);
+    if !score.is_finite() {
+        return Err(format!("non-finite likelihood for {model_name}"));
+    }
+    Ok(score)
+}
+
+fn eval_guide_batch(
+    guide: &Tree,
+    models: &[String],
+    data: &Patterns,
+    sample_bytes: u128,
+) -> Result<Vec<(String, f64)>, String> {
+    let width = outer_width(models.len(), sample_bytes.saturating_mul(2));
+    let mut out = Vec::with_capacity(models.len());
+    let mut iter = models.iter();
+    while iter.len() > 0 {
+        let batch: Vec<&String> = iter.by_ref().take(width).collect();
+        let results: Vec<Result<(String, f64), String>> = if batch.len() == 1 {
+            batch
+                .into_iter()
+                .map(|m| Ok((m.clone(), eval_on_guide(guide, m, data)?)))
+                .collect()
+        } else {
+            batch
+                .into_par_iter()
+                .map(|m| Ok((m.clone(), eval_on_guide(guide, m, data)?)))
+                .collect()
+        };
+        for item in results {
+            out.push(item?);
+        }
+    }
+    Ok(out)
+}
+
+/// Fast two-stage ModelFinder-style selection across all empirical protein matrices
+/// (LG, WAG, POISSON, LGWAG, JTT, VT, MTREV, CPREV, Q.PFAM), FreeRate (+R2..+R4),
+/// and site-heterogeneous profile mixtures (+C10, +C20), or all 6 DNA models + FreeRate.
+fn select_full(
+    a: &Alignment,
+    parts: &mut [Part],
+    aa: bool,
+    args: &Args,
+    auto: &[(usize, bool, &'static str)],
+) -> Result<(String, Option<SearchFit>), String> {
+    let partitioned = args.model == "PARTITIONED";
+    let guide = build_guide_tree(a, aa);
+    let mut report = String::from("selection_basis=guide-tree\nselection_passes=2\n");
+    let mut total_fits = 0usize;
+
+    for &(i, _, key) in auto {
+        let part_blocks = blocks(a, std::slice::from_ref(&parts[i]), 0);
+        let data = &part_blocks[0].data;
+        let part_sites = parts[i].sites.len();
+        let sample_bytes = cache_bytes(&part_blocks);
+        let taxa = a.names.len();
+
+        let stage1: Vec<String> = if aa {
+            let mut v = Vec::new();
+            for &base in &matrices::AA_ALL {
+                v.push(format!("{base}+G4"));
+                if base != "LGWAG" {
+                    v.push(format!("{base}+F+G4"));
+                }
+            }
+            v
+        } else {
+            DNA.iter()
+                .flat_map(|base| ["", "+I", "+G4", "+I+G4"].map(|s| format!("{base}{s}")))
+                .collect()
+        };
+
+        let mut evaluated = eval_guide_batch(&guide, &stage1, data, sample_bytes)?;
+
+        // Rank stage-1 models by the requested criterion to pick the top-2 base matrices.
+        let merit = |model: &str, lnl: f64| -> (Criteria, f64) {
+            let k = (2 * taxa - 3) + parameters(model);
+            let c = Criteria::from_count(k, part_sites, lnl);
+            let v = c.value(key);
+            (c, v)
+        };
+        let mut ranked_s1: Vec<(&str, f64)> = evaluated
+            .iter()
+            .map(|(m, lnl)| (m.as_str(), merit(m, *lnl).1))
+            .collect();
+        ranked_s1.sort_by(|x, y| x.1.total_cmp(&y.1));
+
+        let mut top_bases: Vec<(String, bool)> = Vec::new();
+        for (m, _) in &ranked_s1 {
+            let base = m.split('+').next().unwrap().to_string();
+            if !top_bases.iter().any(|(b, _)| b == &base) {
+                top_bases.push((base, m.contains("+F")));
+                if top_bases.len() == 2 {
+                    break;
+                }
+            }
+        }
+
+        let mut seen: HashSet<String> = evaluated.iter().map(|(m, _)| m.clone()).collect();
+        let mut stage2: Vec<String> = Vec::new();
+        let mut push_unique = |cand: String| {
+            if seen.insert(cand.clone()) {
+                stage2.push(cand);
+            }
+        };
+
+        if aa {
+            if let Some((b1, f1)) = top_bases.first() {
+                let freq = if *f1 { "+F" } else { "" };
+                for suffix in ["", "+I", "+I+G4", "+R2", "+R3", "+R4"] {
+                    push_unique(format!("{b1}{freq}{suffix}"));
+                }
+                if *f1 {
+                    for suffix in ["+R2", "+R3", "+R4"] {
+                        push_unique(format!("{b1}{suffix}"));
+                    }
+                }
+                if b1 != "LGWAG" {
+                    for suffix in ["+C10", "+C10+G4", "+C20", "+C20+G4", "+C10+R3"] {
+                        push_unique(format!("{b1}{suffix}"));
+                    }
+                }
+            }
+            if let Some((b2, f2)) = top_bases.get(1) {
+                let freq = if *f2 { "+F" } else { "" };
+                for suffix in ["+I+G4", "+R2", "+R3", "+R4"] {
+                    push_unique(format!("{b2}{freq}{suffix}"));
+                }
+                if b2 != "LGWAG" {
+                    for suffix in ["+C10+G4", "+C20+G4"] {
+                        push_unique(format!("{b2}{suffix}"));
+                    }
+                } else if let Some(b_single) = ranked_s1
+                    .iter()
+                    .map(|(m, _)| m.split('+').next().unwrap())
+                    .find(|&b| b != "LGWAG" && !top_bases.iter().any(|(tb, _)| tb == b))
+                {
+                    for suffix in ["+C10+G4", "+C20+G4"] {
+                        push_unique(format!("{b_single}{suffix}"));
+                    }
+                }
+            }
+        } else {
+            for (base, _) in &top_bases {
+                for suffix in ["+R2", "+R3", "+R4"] {
+                    push_unique(format!("{base}{suffix}"));
+                }
+            }
+        }
+
+        let s2_res = eval_guide_batch(&guide, &stage2, data, sample_bytes)?;
+        evaluated.extend(s2_res);
+        total_fits += evaluated.len();
+
+        let mut winner = None;
+        let mut min = f64::INFINITY;
+        for (model, lnl) in &evaluated {
+            let (c, score_val) = merit(model, *lnl);
+            let label = if partitioned {
+                format!("{}:{model}", parts[i].name)
+            } else {
+                model.clone()
+            };
+            writeln!(
+                report,
+                "candidate={label}\t{lnl}\t{}\t{}\t{}\t{}",
+                c.k,
+                c.aic,
+                c.aicc.map(|x| x.to_string()).unwrap_or_default(),
+                c.bic
+            )
+            .unwrap();
+            if score_val < min {
+                min = score_val;
+                winner = Some(model.clone());
+            }
+        }
+        let chosen = winner.ok_or_else(|| format!("AICc undefined for {}", parts[i].name))?;
+        writeln!(report, "criterion.{}={key}", parts[i].name).unwrap();
+        if !partitioned {
+            writeln!(report, "criterion={key}").unwrap();
+        }
+        parts[i].model = chosen;
+    }
+    writeln!(report, "selection_fits={total_fits}").unwrap();
+    Ok((report, None))
+}
+
 // Refit the entire linked tree for each distinct model vector. Retain only
 // scores across sweeps plus the single current winning fit, so memory does
 // not grow by a tree per candidate while avoiding a redundant final search.
@@ -2641,13 +2878,16 @@ fn select(
     let partitioned = args.model == "PARTITIONED";
     let mut auto = Vec::new();
     for (i, p) in parts.iter_mut().enumerate() {
-        if let Some(key) = p.model.strip_prefix("AUTO-") {
-            auto.push((i, key.to_string()));
+        if let Some((is_full, key)) = auto_criterion(&p.model) {
+            auto.push((i, is_full, key));
             p.model = if aa { "LG" } else { "JC69" }.into();
         }
     }
     if auto.is_empty() {
         return Ok((String::new(), None));
+    }
+    if auto.iter().any(|&(_, is_full, _)| is_full) {
+        return select_full(a, parts, aa, args, &auto);
     }
     let sample_bytes = cache_bytes(&blocks(a, parts, 0));
     let mut cache = BTreeMap::new();
@@ -2656,7 +2896,7 @@ fn select(
     for pass in 1..=8 {
         let mut report = format!("selection_basis=full-search\nselection_passes={pass}\n");
         let mut changed = false;
-        for &(i, ref key) in &auto {
+        for &(i, _, key) in &auto {
             let mut pending = Vec::new();
             for (idx, model) in models.iter().enumerate() {
                 let mut trial = parts.to_vec();
@@ -4070,4 +4310,66 @@ fn profile_mixtures_c10_c20_match_iqtree_and_derivatives() {
     // Sweep optimization must improve likelihood cleanly with 80 classes.
     let after = sweep(&mut t, std::slice::from_ref(&c20g4));
     assert!(after >= ll_c20g4 - 1e-8);
+}
+
+#[test]
+fn auto_full_selects_extended_models_on_guide_tree() {
+    let a = Alignment::read(
+        ">a\nARNDCQEGHILKMFPSTWYVARNDCQEGHILKMFPSTWYV\n\
+         >b\nVRNDCQEGHILKMFPSTWYVARNDCQEGHILKMFPSTWYV\n\
+         >c\nGYNDCQEGHILKMFPSTWYVLKMFPSTWYVARNDCQEGHI\n\
+         >d\nYYNDCQEGHILKMFPSTWYVLKMFPSTWYVARNDCQEGHL\n",
+        true,
+    )
+    .unwrap();
+    let args = Args {
+        input: String::new(),
+        model: "AUTO-FULL".into(),
+        partitions: None,
+        datatype: Some("aa".into()),
+        starts: 1,
+        search: "NNI".into(),
+        threads: 1,
+        bootstrap: 0,
+        support: "bootstrap".into(),
+        proportional: false,
+        scfl: false,
+        nj_only: false,
+        guided: false,
+        no_signals: true,
+    };
+    let mut parts = vec![Part {
+        name: "all".into(),
+        model: "AUTO-FULL".into(),
+        sites: (0..a.rows[0].len()).collect(),
+    }];
+    let (report, reused) = select(&a, &mut parts, true, &args).unwrap();
+    assert!(reused.is_none());
+    assert!(report.contains("selection_basis=guide-tree"));
+    assert!(report.contains("criterion=BIC"));
+    assert!(report.contains("Q.PFAM+G4"));
+    assert!(report.contains("MTREV+G4"));
+    assert!(report.contains("CPREV+G4"));
+    assert!(report.contains("+C10") && report.contains("+C20") && report.contains("+R3"));
+    assert!(report.matches("candidate=").count() >= 25);
+    assert!(!parts[0].model.starts_with("AUTO-"));
+
+    // DNA AUTO-FULL evaluates 24 classic models + 6 FreeRate models = 30 candidates.
+    let dna = Alignment::parse(
+        ">a\nACGTACGTACGTAAAACCCCGGGGTTTTACGTACGT\n\
+         >b\nACGTACGTACGTAAAACCCCGGGGTTTCACGTACGT\n\
+         >c\nTGCAACGTACGTGGGGCCCCAAAATTTTACGTACGA\n\
+         >d\nTGCAACGTACGTGGGGCCCCAAAATTTCACGTACGA\n",
+    )
+    .unwrap();
+    let mut dna_parts = vec![Part {
+        name: "all".into(),
+        model: "AUTO-FULL-AIC".into(),
+        sites: (0..dna.rows[0].len()).collect(),
+    }];
+    let (dna_report, _) = select(&dna, &mut dna_parts, false, &args).unwrap();
+    assert!(dna_report.contains("selection_basis=guide-tree"));
+    assert!(dna_report.contains("criterion=AIC"));
+    assert_eq!(dna_report.matches("candidate=").count(), 30);
+    assert!(dna_report.contains("+R2") && dna_report.contains("+R3"));
 }

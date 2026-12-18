@@ -184,3 +184,32 @@ def test_phase3_models_and_diagnostic_tabs(window):
     assert rp.indexOf(rp.composition_tab) < 0
     assert rp.indexOf(rp.tests_tab) < 0
     assert rp.indexOf(rp.roots_tab) < 0
+
+
+def test_auto_full_ui_roundtrip_and_guide_tree_tab_title(window):
+    from phyml_core.runner import FileResult
+    window.engine_setting = 'phyrust'
+    window.update_models()
+    for datatype in ('nt', 'aa'):
+        for model in ('AUTO-FULL', 'AUTO-FULL-AIC', 'AUTO-FULL-AICc'):
+            window.params.set_params(dict(datatype=datatype, model=model))
+            assert window.get_current_config()['model'] == model
+
+    rp = window.result_tabs
+    fake = FileResult(
+        file='primates.fa',
+        status='ok',
+        tree='(a:0.1,b:0.1,(c:0.2,d:0.2):0.05);',
+        stats={
+            'model': 'MTREV+R3', 'taxa': '7', 'lnL': '-14561.96', 'time': '1.2 seconds',
+            'criterion': 'BIC', 'selection_basis': 'guide-tree',
+            'models': [
+                dict(model='MTREV+R3', lnL=-14561.96, k=15, AIC=29153.9, BIC=29245.6, dBIC=0.0, wBIC=1.0),
+                dict(model='LG+G4', lnL=-15447.16, k=12, AIC=30918.3, BIC=30991.7, dBIC=1746.1, wBIC=0.0),
+            ],
+        },
+    )
+    rp.show_stats(fake)
+    tab_text = rp.tabText(rp.indexOf(rp.models))
+    assert 'PhyRust' in tab_text and 'BIC' in tab_text and 'ModelFinder' in tab_text
+    assert rp.models.rowCount() == 2
