@@ -3,7 +3,7 @@
 //! - RELL topology tests (KH, SH, ELW) across distinct candidate topologies
 //! - Likelihood-based site concordance factors (sCF_L, Mo et al., 2023)
 use super::*;
-use statrs::distribution::{ChiSquared, ContinuousCDF};
+use statrs::distribution::{Binomial, ChiSquared, Continuous, ContinuousCDF, DiscreteCDF, Normal};
 
 /// Per-taxon compositional homogeneity test against alignment average frequencies.
 /// Writes `<prefix>.composition.tsv` and returns the number of taxa failing at p < 0.05.
@@ -62,7 +62,164 @@ pub(super) fn write_composition(
     Ok(failed)
 }
 
-/// RELL topology tests (KH, SH, ELW) across distinct finalist topologies.
+/// Multiscale bootstrap Approximately Unbiased (AU) test (Shimodaira, 2002,
+/// Systematic Biology 51:492-508) across 10 scales r in [0.5, 1.4].
+pub(super) fn compute_au_pvalues(
+    site_lls: &[Vec<f64>],
+    weights: &[usize],
+    replicates: usize,
+) -> Vec<f64> {
+    const SCALES: [f64; 10] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4];
+    let k = site_lls.len();
+    let m = weights.len();
+    let total_sites: usize = weights.iter().sum();
+    if k < 2 || m == 0 || total_sites == 0 || replicates == 0 {
+        return vec![1.0; k];
+    }
+    let site_to_pat: Vec<usize> = if total_sites <= 2048 {
+        let mut v = Vec::with_capacity(total_sites);
+        for (j, &w) in weights.iter().enumerate() {
+            for _ in 0..w {
+                v.push(j);
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let probs: Vec<f64> = weights
+        .iter()
+        .map(|&w| w as f64 / total_sites as f64)
+        .collect();
+
+    let eval_scale = |(s_idx, &scale): (usize, &f64)| -> Vec<usize> {
+        let n_draw = ((scale * total_sites as f64).round() as usize).max(1);
+        let mut rng = StdRng::seed_from_u64(0xA020_2600 + s_idx as u64);
+        let mut wins = vec![0usize; k];
+        let mut counts = vec![0u32; m];
+        let mut scores = vec![0.0; k];
+        for _ in 0..replicates {
+            counts.fill(0);
+            if !site_to_pat.is_empty() {
+                for _ in 0..n_draw {
+                    counts[site_to_pat[rng.gen_range(0..total_sites)]] += 1;
+                }
+            } else {
+                let mut rem_n = n_draw as u64;
+                let mut rem_p = 1.0_f64;
+                for j in 0..m {
+                    if rem_n == 0 {
+                        break;
+                    }
+                    if j + 1 == m || probs[j] >= rem_p {
+                        counts[j] = rem_n as u32;
+                        break;
+                    }
+                    let pj = (probs[j] / rem_p).clamp(0.0, 1.0);
+                    let drawn = if pj <= 0.0 {
+                        0
+                    } else if pj >= 1.0 {
+                        rem_n
+                    } else {
+                        let dist = Binomial::new(pj, rem_n).unwrap();
+                        let u: f64 = rng.gen();
+                        dist.inverse_cdf(u)
+                    };
+                    counts[j] = drawn as u32;
+                    rem_n -= drawn;
+                    rem_p -= probs[j];
+                }
+            }
+            scores.fill(0.0);
+            for j in 0..m {
+                let c = counts[j];
+                if c > 0 {
+                    let cf = c as f64;
+                    for t in 0..k {
+                        scores[t] += cf * site_lls[t][j];
+                    }
+                }
+            }
+            let best_t = scores
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            wins[best_t] += 1;
+        }
+        wins
+    };
+
+    let scale_wins: Vec<Vec<usize>> = if rayon::current_num_threads() > 1 {
+        SCALES
+            .iter()
+            .enumerate()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(eval_scale)
+            .collect()
+    } else {
+        SCALES.iter().enumerate().map(eval_scale).collect()
+    };
+
+    let norm = Normal::new(0.0, 1.0).unwrap();
+    let bf = replicates as f64;
+    let mut au = vec![0.0; k];
+    for (t, au_slot) in au.iter_mut().enumerate() {
+        let mut s11 = 0.0;
+        let mut s12 = 0.0;
+        let mut s22 = 0.0;
+        let mut t1 = 0.0;
+        let mut t2 = 0.0;
+        let mut interior = 0usize;
+        let mut all_one = true;
+        let mut all_zero = true;
+        for (s_idx, &r) in SCALES.iter().enumerate() {
+            let w_cnt = scale_wins[s_idx][t];
+            if w_cnt < replicates {
+                all_one = false;
+            }
+            if w_cnt > 0 {
+                all_zero = false;
+            }
+            if w_cnt > 0 && w_cnt < replicates {
+                let b = w_cnt as f64 / bf;
+                let z = -norm.inverse_cdf(b);
+                let phi = norm.pdf(z);
+                let wt = bf * phi * phi / (b * (1.0 - b));
+                let sr = r.sqrt();
+                let inv_sr = 1.0 / sr;
+                s11 += wt * r;
+                s12 += wt;
+                s22 += wt / r;
+                t1 += wt * sr * z;
+                t2 += wt * inv_sr * z;
+                interior += 1;
+            }
+        }
+        if all_one {
+            *au_slot = 1.0;
+        } else if all_zero {
+            *au_slot = 0.0;
+        } else if interior >= 2 {
+            let det = s11 * s22 - s12 * s12;
+            if det.abs() > 1e-18 {
+                let d = (s22 * t1 - s12 * t2) / det;
+                let c = (-s12 * t1 + s11 * t2) / det;
+                *au_slot = norm.cdf(c - d).clamp(0.0, 1.0);
+            } else {
+                // Degenerate weights: fall back to r = 1.0 bootstrap probability.
+                *au_slot = (scale_wins[5][t] as f64 / bf).clamp(0.0, 1.0);
+            }
+        } else {
+            *au_slot = (scale_wins[5][t] as f64 / bf).clamp(0.0, 1.0);
+        }
+    }
+    au
+}
+
+/// RELL topology tests (KH, SH, AU, ELW) across distinct finalist topologies.
 /// Writes `<prefix>.tests.tsv` when at least 2 topologies are provided.
 pub(super) fn write_topology_tests(
     path: &str,
@@ -169,18 +326,20 @@ pub(super) fn write_topology_tests(
             }
         }
     }
+    let p_au = compute_au_pvalues(&site_lls, &weights, replicates);
     let mut tsv = std::io::BufWriter::new(fs::File::create(path)?);
     use std::io::Write as IoWrite;
-    writeln!(tsv, "rank\tlnL\tdeltaL\tp_KH\tp_SH\tc_ELW")?;
+    writeln!(tsv, "rank\tlnL\tdeltaL\tp_KH\tp_SH\tp_AU\tc_ELW")?;
     for t in 0..k {
         writeln!(
             tsv,
-            "{}\t{:.10}\t{:.6}\t{:.4}\t{:.4}\t{:.4}",
+            "{}\t{:.10}\t{:.6}\t{:.4}\t{:.4}\t{:.4}\t{:.4}",
             t + 1,
             totals[t],
             deltas[t],
             p_kh[t] as f64 / replicates as f64,
             p_sh[t] as f64 / replicates as f64,
+            p_au[t],
             elw[t] / replicates as f64
         )?;
     }
@@ -1120,5 +1279,36 @@ mod tests {
         assert!(tr.contains("Node1") && tr.contains("Node2"));
         // One node should reconstruct AAACCCTTT and the other AGGCCCTTT.
         assert!(fa.contains("AAACCCTTT") && fa.contains("AGGCCCTTT"), "{fa}");
+    }
+
+    #[test]
+    fn au_test_accepts_best_tree_and_rejects_strongly_wrong_tree() {
+        // 3 trees across 40 sites:
+        // tree 0 is clearly best on 35/40 sites, tree 1 is close-ish on 5 sites, tree 2 is strictly worse.
+        let mut s0 = Vec::with_capacity(40);
+        let mut s1 = Vec::with_capacity(40);
+        let mut s2 = Vec::with_capacity(40);
+        for i in 0..40 {
+            if i < 32 {
+                s0.push(-1.0);
+                s1.push(-1.35);
+                s2.push(-2.5);
+            } else {
+                s0.push(-1.4);
+                s1.push(-1.0);
+                s2.push(-2.5);
+            }
+        }
+        let weights = vec![1usize; 40];
+        let au = compute_au_pvalues(&[s0, s1, s2], &weights, 5000);
+        assert!(au[0] > 0.90, "expected best tree p_AU > 0.90, got {au:?}");
+        assert!(
+            au[1] < 0.15,
+            "expected weaker alt tree p_AU < 0.15, got {au:?}"
+        );
+        assert!(
+            au[2] < 0.01,
+            "expected clearly wrong tree p_AU < 0.01, got {au:?}"
+        );
     }
 }

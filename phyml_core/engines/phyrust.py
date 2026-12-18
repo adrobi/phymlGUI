@@ -174,7 +174,7 @@ class PhyRust(Engine):
         if prefix:
             for suffix, stat_key, ints, floats in (
                 ('composition.tsv', 'composition', ('sites', 'df'), ('chi2', 'p_value')),
-                ('tests.tsv', 'topology_tests', ('rank',), ('lnL', 'deltaL', 'p_KH', 'p_SH', 'c_ELW')),
+                ('tests.tsv', 'topology_tests', ('rank',), ('lnL', 'deltaL', 'p_KH', 'p_SH', 'p_AU', 'c_ELW')),
                 ('roots.tsv', 'roots', ('edge',), ('lnL', 'deltaL', 'root_prob', 'position')),
             ):
                 try:
@@ -182,9 +182,11 @@ class PhyRust(Engine):
                         parsed_rows = []
                         for row in csv.DictReader(stream, delimiter='\t', quoting=csv.QUOTE_NONE):
                             for key in ints:
-                                row[key] = int(row[key])
+                                if key in row:
+                                    row[key] = int(row[key])
                             for key in floats:
-                                row[key] = float(row[key])
+                                if key in row:
+                                    row[key] = float(row[key])
                             parsed_rows.append(row)
                         if parsed_rows:
                             stats[stat_key] = parsed_rows
