@@ -3178,6 +3178,377 @@ fn select_full(
     Ok((report, None))
 }
 
+fn format_site_ranges(sites: &[usize]) -> String {
+    if sites.is_empty() {
+        return String::new();
+    }
+    let mut sorted = sites.to_vec();
+    sorted.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &s in &sorted[1..] {
+        if s == prev + 1 {
+            prev = s;
+        } else {
+            if start == prev {
+                ranges.push(format!("{}", start + 1));
+            } else {
+                ranges.push(format!("{}-{}", start + 1, prev + 1));
+            }
+            start = s;
+            prev = s;
+        }
+    }
+    if start == prev {
+        ranges.push(format!("{}", start + 1));
+    } else {
+        ranges.push(format!("{}-{}", start + 1, prev + 1));
+    }
+    ranges.join(", ")
+}
+
+fn patterns_for_sites(a: &Alignment, sites: &[usize]) -> Patterns {
+    let mut counts = BTreeMap::new();
+    for &idx in sites {
+        *counts
+            .entry(a.rows.iter().map(|r| r[idx]).collect())
+            .or_insert(0) += 1;
+    }
+    Patterns {
+        columns: counts.into_iter().collect(),
+        n: a.names.len(),
+    }
+}
+
+fn eval_subset_model(
+    guide: &Tree,
+    model_name: &str,
+    data: &Patterns,
+    proportional: bool,
+) -> Result<f64, String> {
+    let mut block = Block::new(model_name, data.clone());
+    for _ in 0..2 {
+        block.update(guide);
+        if proportional {
+            let best = maximize(block.part_rate, 0.05, 20.0, |r| {
+                block.part_rate = r;
+                block.score(guide)
+            });
+            block.part_rate = best;
+        }
+    }
+    let score = block.score(guide);
+    if !score.is_finite() {
+        return Err(format!("non-finite likelihood for {model_name}"));
+    }
+    Ok(score)
+}
+
+fn best_model_for_subset(
+    guide: &Tree,
+    a: &Alignment,
+    sites: &[usize],
+    explicit_candidates: &[String],
+    aa: bool,
+    proportional: bool,
+    ln_n_total: f64,
+) -> Result<(String, f64), String> {
+    let data = patterns_for_sites(a, sites);
+    let mut models: Vec<String> = Vec::new();
+    if !explicit_candidates.is_empty() {
+        for m in explicit_candidates {
+            if !models.contains(m) {
+                models.push(m.clone());
+            }
+        }
+    } else if aa {
+        // Two-stage screening: rank all 9 AA bases with +G4, then refine top 2 with rate/freq variants.
+        let stage1: Vec<String> = matrices::AA_ALL.iter().map(|b| format!("{b}+G4")).collect();
+        let mut s1_scores: Vec<(String, f64)> = Vec::with_capacity(stage1.len());
+        for m in &stage1 {
+            let ll = eval_subset_model(guide, m, &data, proportional)?;
+            let bic = -2.0 * ll + (parameters(m) as f64) * ln_n_total;
+            s1_scores.push((m.clone(), bic));
+        }
+        s1_scores.sort_by(|x, y| x.1.total_cmp(&y.1));
+        for (m, _) in s1_scores.iter().take(2) {
+            let base = m.split('+').next().unwrap();
+            for suffix in ["", "+F", "+G4", "+F+G4", "+I", "+I+G4", "+F+I+G4", "+R3"] {
+                let cand = format!("{base}{suffix}");
+                if !models.contains(&cand) {
+                    models.push(cand);
+                }
+            }
+        }
+    } else {
+        // Two-stage DNA screening: rank all 6 bases with +G4, then refine top 2 with rate variants.
+        let stage1: Vec<String> = DNA.iter().map(|b| format!("{b}+G4")).collect();
+        let mut s1_scores: Vec<(String, f64)> = Vec::with_capacity(stage1.len());
+        for m in &stage1 {
+            let ll = eval_subset_model(guide, m, &data, proportional)?;
+            let bic = -2.0 * ll + (parameters(m) as f64) * ln_n_total;
+            s1_scores.push((m.clone(), bic));
+        }
+        s1_scores.sort_by(|x, y| x.1.total_cmp(&y.1));
+        for (m, _) in s1_scores.iter().take(2) {
+            let base = m.split('+').next().unwrap();
+            for suffix in ["", "+I", "+G4", "+I+G4", "+R2", "+R3"] {
+                let cand = format!("{base}{suffix}");
+                if !models.contains(&cand) {
+                    models.push(cand);
+                }
+            }
+        }
+    }
+
+    let mut best_model = String::new();
+    let mut best_ll = f64::NEG_INFINITY;
+    let mut best_bic = f64::INFINITY;
+    for m in &models {
+        let ll = eval_subset_model(guide, m, &data, proportional)?;
+        let bic = -2.0 * ll + (parameters(m) as f64) * ln_n_total;
+        if bic < best_bic {
+            best_bic = bic;
+            best_ll = ll;
+            best_model = m.clone();
+        }
+    }
+    Ok((best_model, best_ll))
+}
+
+/// PartitionFinder / MFP+MERGE greedy BIC partition merging on a shared guide tree.
+fn merge_partitions(
+    a: &Alignment,
+    parts: &mut Vec<Part>,
+    aa: bool,
+    args: &Args,
+    scheme_path: Option<&str>,
+) -> Result<String, String> {
+    let initial_count = parts.len();
+    let total_sites = a.rows[0].len();
+    let ln_n = (total_sites.max(1) as f64).ln();
+    let guide = build_guide_tree(a, aa);
+    let prop = args.proportional;
+
+    struct Cluster {
+        id: usize,
+        name: String,
+        sites: Vec<usize>,
+        is_auto: bool,
+        model: String,
+        ll: f64,
+    }
+
+    struct InitSpec {
+        id: usize,
+        name: String,
+        sites: Vec<usize>,
+        is_auto: bool,
+        fixed: Vec<String>,
+    }
+    struct PairJob {
+        k0: usize,
+        k1: usize,
+        sites: Vec<usize>,
+        fixed: Vec<String>,
+    }
+
+    let mut next_id = 0usize;
+    let init_specs: Vec<InitSpec> = parts
+        .iter()
+        .map(|p| {
+            let id = next_id;
+            next_id += 1;
+            let is_auto = auto_criterion(&p.model).is_some();
+            let fixed = if is_auto {
+                vec![]
+            } else {
+                vec![p.model.clone()]
+            };
+            InitSpec {
+                id,
+                name: p.name.clone(),
+                sites: p.sites.clone(),
+                is_auto,
+                fixed,
+            }
+        })
+        .collect();
+
+    let eval_cluster = |spec: InitSpec| -> Result<Cluster, String> {
+        let (model, ll) =
+            best_model_for_subset(&guide, a, &spec.sites, &spec.fixed, aa, prop, ln_n)?;
+        Ok(Cluster {
+            id: spec.id,
+            name: spec.name,
+            sites: spec.sites,
+            is_auto: spec.is_auto,
+            model,
+            ll,
+        })
+    };
+
+    let mut clusters: Vec<Cluster> = if init_specs.len() > 1 && rayon::current_num_threads() > 1 {
+        init_specs
+            .into_par_iter()
+            .map(eval_cluster)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        init_specs
+            .into_iter()
+            .map(eval_cluster)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let scheme_bic = |cs: &[Cluster]| -> f64 {
+        let ll_sum: f64 = cs.iter().map(|c| c.ll).sum();
+        let k = (2 * a.names.len() - 3)
+            + cs.iter().map(|c| parameters(&c.model)).sum::<usize>()
+            + if prop && cs.len() > 1 {
+                cs.len() - 1
+            } else {
+                0
+            };
+        -2.0 * ll_sum + (k as f64) * ln_n
+    };
+
+    let initial_bic = scheme_bic(&clusters);
+    let mut current_bic = initial_bic;
+    let mut pair_cache: BTreeMap<(usize, usize), (String, f64)> = BTreeMap::new();
+    let mut report = format!(
+        "partition_merge=greedy-bic\ninitial_partitions={initial_count}\nmerge_bic_before={initial_bic:.6}\n"
+    );
+
+    let prop_penalty = if prop { 1.0 } else { 0.0 };
+    while clusters.len() > 1 {
+        let mut to_eval: Vec<PairJob> = Vec::new();
+        for i in 0..clusters.len() {
+            for j in (i + 1)..clusters.len() {
+                let key = (
+                    clusters[i].id.min(clusters[j].id),
+                    clusters[i].id.max(clusters[j].id),
+                );
+                if !pair_cache.contains_key(&key) {
+                    let mut merged_sites = clusters[i].sites.clone();
+                    merged_sites.extend_from_slice(&clusters[j].sites);
+                    merged_sites.sort_unstable();
+                    let fixed = if clusters[i].is_auto || clusters[j].is_auto {
+                        vec![]
+                    } else if clusters[i].model == clusters[j].model {
+                        vec![clusters[i].model.clone()]
+                    } else {
+                        vec![clusters[i].model.clone(), clusters[j].model.clone()]
+                    };
+                    to_eval.push(PairJob {
+                        k0: key.0,
+                        k1: key.1,
+                        sites: merged_sites,
+                        fixed,
+                    });
+                }
+            }
+        }
+        type PairResult = ((usize, usize), (String, f64));
+        let eval_job = |job: PairJob| -> Result<PairResult, String> {
+            let res = best_model_for_subset(&guide, a, &job.sites, &job.fixed, aa, prop, ln_n)?;
+            Ok(((job.k0, job.k1), res))
+        };
+        let computed = if to_eval.len() > 1 && rayon::current_num_threads() > 1 {
+            to_eval
+                .into_par_iter()
+                .map(eval_job)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            to_eval
+                .into_iter()
+                .map(eval_job)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (key, val) in computed {
+            pair_cache.insert(key, val);
+        }
+
+        let mut best_pair: Option<(usize, usize, f64, String, f64)> = None;
+        for i in 0..clusters.len() {
+            for j in (i + 1)..clusters.len() {
+                let key = (
+                    clusters[i].id.min(clusters[j].id),
+                    clusters[i].id.max(clusters[j].id),
+                );
+                let (m_ij, ll_ij) = &pair_cache[&key];
+                let dp = (parameters(m_ij) as f64)
+                    - (parameters(&clusters[i].model) as f64)
+                    - (parameters(&clusters[j].model) as f64)
+                    - prop_penalty;
+                let delta_bic = -2.0 * (*ll_ij - clusters[i].ll - clusters[j].ll) + dp * ln_n;
+                if delta_bic < -1e-6 && best_pair.as_ref().is_none_or(|b| delta_bic < b.2) {
+                    best_pair = Some((i, j, delta_bic, m_ij.clone(), *ll_ij));
+                }
+            }
+        }
+        let Some((i, j, delta_bic, m_ij, ll_ij)) = best_pair else {
+            break;
+        };
+        let right = clusters.remove(j);
+        let left = clusters.remove(i);
+        let mut sites = left.sites;
+        sites.extend(right.sites);
+        sites.sort_unstable();
+        let name = format!("{}+{}", left.name, right.name);
+        writeln!(
+            report,
+            "merge_step={}+{}->{name}\t{m_ij}\tdeltaBIC={delta_bic:.4}",
+            left.name, right.name
+        )
+        .unwrap();
+        let id = next_id;
+        next_id += 1;
+        clusters.push(Cluster {
+            id,
+            name,
+            sites,
+            is_auto: left.is_auto || right.is_auto,
+            model: m_ij,
+            ll: ll_ij,
+        });
+        current_bic = scheme_bic(&clusters);
+    }
+
+    writeln!(
+        report,
+        "merged_partitions={}\nmerge_bic_after={current_bic:.6}",
+        clusters.len()
+    )
+    .unwrap();
+
+    *parts = clusters
+        .into_iter()
+        .map(|c| Part {
+            name: c.name,
+            sites: c.sites,
+            model: c.model,
+        })
+        .collect();
+
+    if let Some(path) = scheme_path {
+        let mut txt = String::new();
+        for p in parts.iter() {
+            writeln!(
+                txt,
+                "{}, {} = {}",
+                p.model,
+                p.name,
+                format_site_ranges(&p.sites)
+            )
+            .unwrap();
+        }
+        fs::write(path, txt).map_err(|e| format!("failed to write {path}: {e}"))?;
+        writeln!(report, "best_scheme={path}").unwrap();
+    }
+    Ok(report)
+}
+
 // Refit the entire linked tree for each distinct model vector. Retain only
 // scores across sweeps plus the single current winning fit, so memory does
 // not grow by a tree per candidate while avoiding a redundant final search.
@@ -3353,7 +3724,15 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         return Ok(());
     }
     let partitioned = args.model == "PARTITIONED";
-    let (report, reused) = select(&a, &mut parts, aa, args)?;
+    let (report, reused) = if partitioned && args.merge_partitions {
+        let scheme_path = format!("{}.phyrust.best_scheme.txt", args.input);
+        (
+            merge_partitions(&a, &mut parts, aa, args, Some(&scheme_path))?,
+            None,
+        )
+    } else {
+        select(&a, &mut parts, aa, args)?
+    };
     let mut ensemble = guided::Ensemble::default();
     let mut finalists = Vec::new();
     let (tree, b, scores) = match reused {
@@ -4651,6 +5030,7 @@ fn auto_full_selects_extended_models_on_guide_tree() {
         bootstrap: 0,
         support: "bootstrap".into(),
         proportional: false,
+        merge_partitions: false,
         scfl: false,
         nj_only: false,
         guided: false,
@@ -4733,4 +5113,71 @@ fn c60_and_em_mixture_weights_improve_likelihood_monotonically() {
         ll_opt > ll_fixed + 10.0,
         "expected EM +W to substantially beat fixed C10 on hydrophobic alignment: fixed={ll_fixed} opt={ll_opt}"
     );
+}
+
+#[test]
+fn greedy_partition_merge_combines_identical_and_separates_divergent() {
+    assert_eq!(format_site_ranges(&[0, 1, 2, 5, 6, 9]), "1-3, 6-7, 10");
+    // g1 (1-40) and g2 (41-80): identical AT-rich slow process;
+    // g3 (81-120): strongly divergent GC-rich process.
+    let at_a = "AAATTTAAATAAATTTTAAA".repeat(2);
+    let at_b = "AAATTTAAATAAATTTTAAA".repeat(2);
+    let at_c = "AAATTTAAATAAATTTTATT".repeat(2);
+    let at_d = "AAATTTAAATAAATTTTATT".repeat(2);
+    let gc_a = "CCCGGGCCCGCCCGGGGCCC".repeat(2);
+    let gc_b = "CCCGGGCCCGCCCGGGGCCG".repeat(2);
+    let gc_c = "GGGCCCGGGCGGGCCCCGGG".repeat(2);
+    let gc_d = "GGGCCCGGGCGGGCCCCGGC".repeat(2);
+    let fasta = format!(
+        ">a\n{at_a}{at_a}{gc_a}\n>b\n{at_b}{at_b}{gc_b}\n>c\n{at_c}{at_c}{gc_c}\n>d\n{at_d}{at_d}{gc_d}\n"
+    );
+    let a = Alignment::parse(&fasta).unwrap();
+    let mut parts = vec![
+        Part {
+            name: "g1".into(),
+            model: "AUTO-FULL".into(),
+            sites: (0..40).collect(),
+        },
+        Part {
+            name: "g2".into(),
+            model: "AUTO-FULL".into(),
+            sites: (40..80).collect(),
+        },
+        Part {
+            name: "g3".into(),
+            model: "AUTO-FULL".into(),
+            sites: (80..120).collect(),
+        },
+    ];
+    let args = Args {
+        input: String::new(),
+        model: "PARTITIONED".into(),
+        partitions: None,
+        datatype: Some("nt".into()),
+        starts: 1,
+        search: "NNI".into(),
+        threads: 1,
+        bootstrap: 0,
+        support: "bootstrap".into(),
+        proportional: true,
+        merge_partitions: true,
+        scfl: false,
+        nj_only: false,
+        guided: false,
+        sitefreq: None,
+        no_signals: true,
+    };
+    let report = merge_partitions(&a, &mut parts, false, &args, None).unwrap();
+    assert!(report.contains("partition_merge=greedy-bic"));
+    assert!(report.contains("initial_partitions=3"));
+    // g1 and g2 must merge into a single partition while g3 stays separate.
+    assert_eq!(
+        parts.len(),
+        2,
+        "expected 2 merged partitions, got report:\n{report}"
+    );
+    assert!(parts
+        .iter()
+        .any(|p| p.sites.len() == 80 && p.name.contains("g1") && p.name.contains("g2")));
+    assert!(parts.iter().any(|p| p.sites.len() == 40 && p.name == "g3"));
 }

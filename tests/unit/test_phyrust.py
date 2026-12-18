@@ -635,3 +635,46 @@ def test_pmsf_and_sitefreq_verified_against_iqtree(tmp_path):
         iq_ll = next(float(line.split(':')[1].split()[0]) for line in iq_txt.splitlines()
                      if line.startswith('Log-likelihood of the tree:'))
         assert pr_ll == pytest.approx(iq_ll, abs=1e-3), f'PMSF: PhyRust={pr_ll} vs IQ-TREE={iq_ll}'
+
+
+def test_greedy_partition_merging_cli(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    at_a = 'AAATTTAAATAAATTTTAAA' * 2
+    at_b = 'AAATTTAAATAAATTTTAAA' * 2
+    at_c = 'AAATTTAAATAAATTTTATT' * 2
+    at_d = 'AAATTTAAATAAATTTTATT' * 2
+    gc_a = 'CCCGGGCCCGCCCGGGGCCC' * 2
+    gc_b = 'CCCGGGCCCGCCCGGGGCCG' * 2
+    gc_c = 'GGGCCCGGGCGGGCCCCGGG' * 2
+    gc_d = 'GGGCCCGGGCGGGCCCCGGC' * 2
+    dna_src = tmp_path / 'merge_test.fa'
+    dna_src.write_text(
+        f'>a\n{at_a}{at_a}{gc_a}\n>b\n{at_b}{at_b}{gc_b}\n'
+        f'>c\n{at_c}{at_c}{gc_c}\n>d\n{at_d}{at_d}{gc_d}\n',
+        encoding='utf-8',
+    )
+    parts_file = tmp_path / 'parts.txt'
+    parts_file.write_text(
+        'AUTO-FULL, g1 = 1-40\nAUTO-FULL, g2 = 41-80\nAUTO-FULL, g3 = 81-120\n',
+        encoding='utf-8',
+    )
+    params = dict(
+        datatype='nt', model='PARTITIONED', phyrust_partitions=str(parts_file),
+        phyrust_proportional=True, phyrust_merge=True, support_method='0', mpi_np='2',
+    )
+    assert not engine.validate(params, paths)
+    subprocess.run(engine.command(exe, str(dna_src), params), check=True)
+    stats = engine.parse_stats(engine.outputs(str(dna_src)))
+    assert stats['partition_merge'] == 'greedy-bic'
+    assert int(stats['initial_partitions']) == 3
+    assert int(stats['merged_partitions']) == 2
+    assert float(stats['merge_bic_after']) < float(stats['merge_bic_before'])
+    scheme = Path(str(dna_src) + '.phyrust.best_scheme.txt')
+    assert scheme.is_file()
+    scheme_lines = [l for l in scheme.read_text(encoding='utf-8').splitlines() if l.strip()]
+    assert len(scheme_lines) == 2

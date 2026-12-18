@@ -46,6 +46,9 @@ struct Args {
     /// Edge-proportional partition rates (one relative rate multiplier per partition).
     #[arg(long)]
     proportional: bool,
+    /// Greedily merge partitions that improve BIC (PartitionFinder / MFP+MERGE style).
+    #[arg(long)]
+    merge_partitions: bool,
     /// Compute likelihood-based site concordance factors (sCF_L) in signals.tsv.
     #[arg(long)]
     scfl: bool,
@@ -101,8 +104,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.guided && (!linked::protein(&args.model) || args.search != "SPR" || args.nj_only) {
         return Err("--guided requires explicit protein model and --search SPR".into());
     }
-    if args.proportional && args.model != "PARTITIONED" {
-        return Err("--proportional requires --model PARTITIONED".into());
+    if (args.proportional || args.merge_partitions) && args.model != "PARTITIONED" {
+        return Err("--proportional and --merge-partitions require --model PARTITIONED".into());
     }
     if args.support == "tbe" && args.bootstrap == 0 {
         return Err("--support tbe requires --bootstrap N (N >= 1)".into());

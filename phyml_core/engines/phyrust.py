@@ -91,6 +91,8 @@ class PhyRust(Engine):
                         os.path.abspath(param_text(params, 'phyrust_partitions'))])
             if params.get('phyrust_proportional'):
                 cmd.append('--proportional')
+            if params.get('phyrust_merge'):
+                cmd.append('--merge-partitions')
         if params.get('phyrust_scfl'):
             cmd.append('--scfl')
         method = param_text(params, 'support_method', '0')
