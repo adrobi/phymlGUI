@@ -27,28 +27,27 @@ fn counts(data: &Patterns, ids: [usize; 4]) -> [usize; 3] {
 }
 
 pub fn write(path: &str, tree: &Tree, data: &Patterns, names: &[String]) -> io::Result<()> {
-    write_with_scfl(path, tree, data, names, None)
+    write_with_factors(path, tree, data, names, None, None)
 }
 
-pub fn write_with_scfl(
+pub fn write_with_factors(
     path: &str,
     tree: &Tree,
     data: &Patterns,
     names: &[String],
     scfl: Option<&std::collections::BTreeMap<usize, [f64; 3]>>,
+    gcf: Option<&std::collections::BTreeMap<usize, ([f64; 4], usize)>>,
 ) -> io::Result<()> {
     let mut tsv = BufWriter::new(std::fs::File::create(path)?);
+    let mut header = String::from("edge\tlength\tsCF\tsDF1\tsDF2");
     if scfl.is_some() {
-        writeln!(
-            tsv,
-            "edge\tlength\tsCF\tsDF1\tsDF2\tsCF_L\tsDF1_L\tsDF2_L\tused\tsampled\tdecisive\tA\tB\tC\tD"
-        )?;
-    } else {
-        writeln!(
-            tsv,
-            "edge\tlength\tsCF\tsDF1\tsDF2\tused\tsampled\tdecisive\tA\tB\tC\tD"
-        )?;
+        header.push_str("\tsCF_L\tsDF1_L\tsDF2_L");
     }
+    if gcf.is_some() {
+        header.push_str("\tgCF\tgDF1\tgDF2\tgDFP\tgN");
+    }
+    header.push_str("\tused\tsampled\tdecisive\tA\tB\tC\tD");
+    writeln!(tsv, "{header}")?;
     let escaped: Vec<_> = names
         .iter()
         .map(|name| name.replace('%', "%25").replace(',', "%2C"))
@@ -72,27 +71,30 @@ pub fn write_with_scfl(
             })
             .collect::<Vec<_>>()
             .join("\t");
+        write!(tsv, "{}\t{:.10}\t{a}\t{b}\t{c}", i + 1, e.length)?;
         if let Some(map) = scfl {
             let [la, lb, lc] = map
                 .get(&i)
                 .map(|vals| vals.map(|v| format!("{v:.5}")))
                 .unwrap_or_else(|| ["NA".to_string(), "NA".to_string(), "NA".to_string()]);
-            writeln!(
-                tsv,
-                "{}\t{:.10}\t{a}\t{b}\t{c}\t{la}\t{lb}\t{lc}\t{used}\t{}\t{decisive}\t{labels}",
-                i + 1,
-                e.length,
-                sampled
-            )?;
-        } else {
-            writeln!(
-                tsv,
-                "{}\t{:.10}\t{a}\t{b}\t{c}\t{used}\t{}\t{decisive}\t{labels}",
-                i + 1,
-                e.length,
-                sampled
-            )?;
+            write!(tsv, "\t{la}\t{lb}\t{lc}")?;
         }
+        if let Some(gmap) = gcf {
+            if let Some(&(vals, gn)) = gmap.get(&i) {
+                if gn > 0 {
+                    write!(
+                        tsv,
+                        "\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{gn}",
+                        vals[0], vals[1], vals[2], vals[3]
+                    )?;
+                } else {
+                    write!(tsv, "\tNA\tNA\tNA\tNA\t0")?;
+                }
+            } else {
+                write!(tsv, "\tNA\tNA\tNA\tNA\t0")?;
+            }
+        }
+        writeln!(tsv, "\t{used}\t{sampled}\t{decisive}\t{labels}")?;
         Ok(())
     })?;
     tsv.flush()

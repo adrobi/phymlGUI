@@ -678,3 +678,74 @@ def test_greedy_partition_merging_cli(tmp_path):
     assert scheme.is_file()
     scheme_lines = [l for l in scheme.read_text(encoding='utf-8').splitlines() if l.strip()]
     assert len(scheme_lines) == 2
+
+
+def test_gcf_verified_against_iqtree(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    # 5-taxon 4-locus alignment:
+    # locus1, locus2 support ((a,b),(c,d),e);
+    # locus3 supports ((a,c),(b,d),e) (discordant);
+    # locus4 has taxon e all-gaps (missing taxon, still decisive for (a,b)|(c,d)!).
+    l1 = dict(a='AAAAAACCCC', b='AAAAAACCCC', c='GGGGGGTTTT', d='GGGGGGTTTT', e='GGGGGGAAAA')
+    l2 = dict(a='TTTTTTGGGG', b='TTTTTTGGGG', c='CCCCCCAAAA', d='CCCCCCAAAA', e='CCCCCCTTTT')
+    l3 = dict(a='AAAAAACCCC', b='GGGGGGTTTT', c='AAAAAACCCC', d='GGGGGGTTTT', e='GGGGGGAAAA')
+    l4 = dict(a='AAAAAACCCC', b='AAAAAACCCC', c='GGGGGGTTTT', d='GGGGGGTTTT', e='----------')
+    dna_src = tmp_path / 'gcf_test.fa'
+    dna_src.write_text(
+        ''.join(f'>{t}\n{l1[t]}{l2[t]}{l3[t]}{l4[t]}\n' for t in ('a', 'b', 'c', 'd', 'e')),
+        encoding='utf-8',
+    )
+    parts_file = tmp_path / 'gcf_parts.txt'
+    parts_file.write_text(
+        'JC69, l1 = 1-10\nJC69, l2 = 11-20\nJC69, l3 = 21-30\nJC69, l4 = 31-40\n',
+        encoding='utf-8',
+    )
+    params = dict(
+        datatype='nt', model='PARTITIONED', phyrust_partitions=str(parts_file),
+        phyrust_gcf=True, support_method='0', mpi_np='2',
+    )
+    assert not engine.validate(params, paths)
+    subprocess.run(engine.command(exe, str(dna_src), params), check=True)
+    outputs = engine.outputs(str(dna_src))
+    stats = engine.parse_stats(outputs)
+    assert int(stats['gcf_loci']) == 4
+    loci_trees = Path(str(dna_src) + '.phyrust.loci.treefile')
+    assert loci_trees.is_file()
+    assert len([l for l in loci_trees.read_text(encoding='utf-8').splitlines() if l.strip()]) == 4
+    assert 'signals' in stats and len(stats['signals']) == 2
+    for row in stats['signals']:
+        assert 'gCF' in row and 'gDF1' in row and 'gDF2' in row and 'gDFP' in row and 'gN' in row
+        assert row['gN'] >= 3
+        assert row['gCF'] + row['gDF1'] + row['gDF2'] + row['gDFP'] == pytest.approx(100.0, abs=1e-3)
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    if iqtree:
+        prefix = str(tmp_path / 'iq_gcf')
+        subprocess.run(
+            [iqtree, '-t', outputs.tree, '--gcf', str(loci_trees), '--prefix', prefix, '-redo', '-quiet'],
+            capture_output=True, text=True, check=True,
+        )
+        stat_path = Path(prefix + '.cf.stat')
+        iq_rows = []
+        for line in stat_path.read_text(encoding='utf-8').splitlines():
+            if not line.strip() or line.startswith('#') or line.startswith('ID'):
+                continue
+            cols = line.split('\t')
+            iq_rows.append((float(cols[1]), float(cols[3]), float(cols[5]), float(cols[7]), int(cols[9])))
+        pr_rows = sorted(
+            (r['gCF'], sorted((r['gDF1'], r['gDF2'])), r['gDFP'], r['gN'])
+            for r in stats['signals']
+        )
+        iq_norm = sorted((cf, sorted((d1, d2)), dfp, gn) for cf, d1, d2, dfp, gn in iq_rows)
+        assert len(pr_rows) == len(iq_norm)
+        for pr, iq in zip(pr_rows, iq_norm):
+            assert pr[0] == pytest.approx(iq[0], abs=0.05), f'gCF {pr} vs {iq}'
+            assert pr[1][0] == pytest.approx(iq[1][0], abs=0.05), f'gDF {pr} vs {iq}'
+            assert pr[1][1] == pytest.approx(iq[1][1], abs=0.05), f'gDF {pr} vs {iq}'
+            assert pr[2] == pytest.approx(iq[2], abs=0.05), f'gDFP {pr} vs {iq}'
+            assert pr[3] == iq[3], f'gN {pr} vs {iq}'

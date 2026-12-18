@@ -93,6 +93,8 @@ class PhyRust(Engine):
                 cmd.append('--proportional')
             if params.get('phyrust_merge'):
                 cmd.append('--merge-partitions')
+            if params.get('phyrust_gcf'):
+                cmd.append('--gcf')
         if params.get('phyrust_scfl'):
             cmd.append('--scfl')
         method = param_text(params, 'support_method', '0')
@@ -155,7 +157,10 @@ class PhyRust(Engine):
                 for row in csv.DictReader(stream, delimiter='\t', quoting=csv.QUOTE_NONE):
                     for key in ('edge', 'used', 'sampled', 'decisive'):
                         row[key] = int(row[key])
-                    for key in ('sCF', 'sDF1', 'sDF2', 'sCF_L', 'sDF1_L', 'sDF2_L'):
+                    if 'gN' in row:
+                        row['gN'] = int(row['gN'])
+                    for key in ('sCF', 'sDF1', 'sDF2', 'sCF_L', 'sDF1_L', 'sDF2_L',
+                                'gCF', 'gDF1', 'gDF2', 'gDFP'):
                         if key in row:
                             row[key] = '—' if row[key] == 'NA' else float(row[key])
                     signals.append(row)

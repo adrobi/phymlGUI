@@ -52,6 +52,9 @@ struct Args {
     /// Compute likelihood-based site concordance factors (sCF_L) in signals.tsv.
     #[arg(long)]
     scfl: bool,
+    /// Fit per-partition ML gene trees (.loci.treefile) and compute gene concordance factors (gCF).
+    #[arg(long)]
+    gcf: bool,
     #[arg(long)]
     nj_only: bool,
     /// Protein SPR: prioritize ambiguous/conflicting edges and stop converged starts early.
@@ -104,8 +107,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.guided && (!linked::protein(&args.model) || args.search != "SPR" || args.nj_only) {
         return Err("--guided requires explicit protein model and --search SPR".into());
     }
-    if (args.proportional || args.merge_partitions) && args.model != "PARTITIONED" {
-        return Err("--proportional and --merge-partitions require --model PARTITIONED".into());
+    if (args.proportional || args.merge_partitions || args.gcf) && args.model != "PARTITIONED" {
+        return Err(
+            "--proportional, --merge-partitions, and --gcf require --model PARTITIONED".into(),
+        );
     }
     if args.support == "tbe" && args.bootstrap == 0 {
         return Err("--support tbe requires --bootstrap N (N >= 1)".into());

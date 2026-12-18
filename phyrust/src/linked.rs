@@ -3724,6 +3724,10 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         return Ok(());
     }
     let partitioned = args.model == "PARTITIONED";
+    let initial_parts = parts.clone();
+    if args.gcf && initial_parts.len() < 2 {
+        return Err("--gcf requires at least 2 partitions".into());
+    }
     let (report, reused) = if partitioned && args.merge_partitions {
         let scheme_path = format!("{}.phyrust.best_scheme.txt", args.input);
         (
@@ -3886,12 +3890,22 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         } else {
             None
         };
-        crate::signal::write_with_scfl(
+        let gcf_map = if args.gcf && partitioned {
+            let loci_path = format!("{prefix}.loci.treefile");
+            let (map, n_loci) =
+                diagnostics::fit_locus_trees_and_gcf(&a, &initial_parts, &tree, aa, &loci_path)?;
+            writeln!(stats, "gcf_loci={n_loci}\nloci_trees={loci_path}")?;
+            Some(map)
+        } else {
+            None
+        };
+        crate::signal::write_with_factors(
             &format!("{prefix}.signals.tsv"),
             &tree,
             &data,
             &a.names,
             scfl_map.as_ref(),
+            gcf_map.as_ref(),
         )?;
         let failed = diagnostics::write_composition(
             &format!("{prefix}.composition.tsv"),
@@ -5032,6 +5046,7 @@ fn auto_full_selects_extended_models_on_guide_tree() {
         proportional: false,
         merge_partitions: false,
         scfl: false,
+        gcf: false,
         nj_only: false,
         guided: false,
         sitefreq: None,
@@ -5162,6 +5177,7 @@ fn greedy_partition_merge_combines_identical_and_separates_divergent() {
         proportional: true,
         merge_partitions: true,
         scfl: false,
+        gcf: false,
         nj_only: false,
         guided: false,
         sitefreq: None,

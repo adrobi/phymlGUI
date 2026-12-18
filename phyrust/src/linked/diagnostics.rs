@@ -366,6 +366,231 @@ pub(super) fn scf_likelihood(tree: &Tree, block: &Block) -> BTreeMap<usize, [f64
     results.into_iter().collect()
 }
 
+/// Canonical unrooted bipartition on a subset of global taxon IDs `present`:
+/// returns the sorted side that does NOT contain `min(present)`.
+fn canonical_split_on_subset(side: &[usize], present: &[usize]) -> Vec<usize> {
+    let min_id = present[0];
+    let has_min = side.binary_search(&min_id).is_ok();
+    if has_min {
+        let side_set: HashSet<usize> = side.iter().copied().collect();
+        present
+            .iter()
+            .copied()
+            .filter(|t| !side_set.contains(t))
+            .collect()
+    } else {
+        let mut out = side.to_vec();
+        out.sort_unstable();
+        out
+    }
+}
+
+/// Extract canonical splits of a locus tree whose local tip indices `0..present.len()`
+/// correspond to sorted global taxon IDs `present`.
+fn locus_tree_splits(tree: &Tree, present: &[usize]) -> HashSet<Vec<usize>> {
+    let mut splits = HashSet::new();
+    for e in &tree.edges {
+        let [u, v] = e.ends;
+        if u < tree.n || v < tree.n {
+            continue;
+        }
+        let mut local_leaves = Vec::new();
+        tree.leaves(u, v, &mut local_leaves);
+        let mut global_side: Vec<usize> = local_leaves.into_iter().map(|i| present[i]).collect();
+        global_side.sort_unstable();
+        splits.insert(canonical_split_on_subset(&global_side, present));
+    }
+    splits
+}
+
+pub(super) type GcfMap = BTreeMap<usize, ([f64; 4], usize)>;
+
+struct GeneSplits {
+    present_set: HashSet<usize>,
+    present_sorted: Vec<usize>,
+    splits: HashSet<Vec<usize>>,
+}
+
+/// Compute Gene Concordance Factors (`gCF`, `gDF1`, `gDF2`, `gDFP`, `gN`; Minh et al., 2020)
+/// for every internal branch of `species` given a slice of `(present_global_taxa, locus_tree)` pairs.
+pub(super) fn compute_gcf(species: &Tree, gene_trees: &[(Vec<usize>, Tree)]) -> GcfMap {
+    let prepped: Vec<GeneSplits> = gene_trees
+        .iter()
+        .filter(|(present, _)| present.len() >= 4)
+        .map(|(present, gt)| GeneSplits {
+            present_set: present.iter().copied().collect(),
+            present_sorted: present.clone(),
+            splits: locus_tree_splits(gt, present),
+        })
+        .collect();
+
+    let mut out = BTreeMap::new();
+    for (edge_idx, e) in species.edges.iter().enumerate() {
+        let [u, v] = e.ends;
+        if u < species.n || v < species.n {
+            continue;
+        }
+        // Match signal::visit clade grouping: two subtrees on u's side (A, B) and two on v's side (C, D).
+        let mut groups = Vec::with_capacity(4);
+        for (node, other) in [(u, v), (v, u)] {
+            for (child, _) in species.children(node, other) {
+                let mut leaves = Vec::new();
+                species.leaves(child, node, &mut leaves);
+                leaves.sort_unstable();
+                groups.push(leaves);
+            }
+        }
+        if groups.len() != 4 {
+            continue;
+        }
+        let (mut gc, mut gd1, mut gd2, mut gdp, mut gn) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for GeneSplits {
+            present_set,
+            present_sorted,
+            splits,
+        } in &prepped
+        {
+            let a_k: Vec<usize> = groups[0]
+                .iter()
+                .copied()
+                .filter(|t| present_set.contains(t))
+                .collect();
+            let b_k: Vec<usize> = groups[1]
+                .iter()
+                .copied()
+                .filter(|t| present_set.contains(t))
+                .collect();
+            let c_k: Vec<usize> = groups[2]
+                .iter()
+                .copied()
+                .filter(|t| present_set.contains(t))
+                .collect();
+            let d_k: Vec<usize> = groups[3]
+                .iter()
+                .copied()
+                .filter(|t| present_set.contains(t))
+                .collect();
+            if a_k.is_empty() || b_k.is_empty() || c_k.is_empty() || d_k.is_empty() {
+                continue;
+            }
+            gn += 1;
+            let mut s0 = a_k.clone();
+            s0.extend_from_slice(&b_k);
+            s0.sort_unstable();
+            if splits.contains(&canonical_split_on_subset(&s0, present_sorted)) {
+                gc += 1;
+                continue;
+            }
+            let mut s1 = a_k.clone();
+            s1.extend_from_slice(&c_k);
+            s1.sort_unstable();
+            if splits.contains(&canonical_split_on_subset(&s1, present_sorted)) {
+                gd1 += 1;
+                continue;
+            }
+            let mut s2 = a_k;
+            s2.extend_from_slice(&d_k);
+            s2.sort_unstable();
+            if splits.contains(&canonical_split_on_subset(&s2, present_sorted)) {
+                gd2 += 1;
+                continue;
+            }
+            gdp += 1;
+        }
+        let vals = if gn > 0 {
+            let f = 100.0 / gn as f64;
+            [
+                gc as f64 * f,
+                gd1 as f64 * f,
+                gd2 as f64 * f,
+                gdp as f64 * f,
+            ]
+        } else {
+            [0.0; 4]
+        };
+        out.insert(edge_idx, (vals, gn));
+    }
+    out
+}
+
+/// Fit one ML gene tree per partition (excluding taxa that are 100% gaps/missing in that locus),
+/// write `<prefix>.loci.treefile`, and compute exact `gCF / gDF1 / gDF2 / gDFP / gN`.
+pub(super) fn fit_locus_trees_and_gcf(
+    a: &Alignment,
+    loci: &[Part],
+    species: &Tree,
+    aa: bool,
+    loci_path: &str,
+) -> Result<(GcfMap, usize), String> {
+    let states = if aa { 20usize } else { 4usize };
+    let full_mask = if aa { (1u32 << 20) - 1 } else { 15u32 };
+    let fit_one = |part: &Part| -> Result<Option<(Vec<usize>, Tree, String)>, String> {
+        let present: Vec<usize> = (0..a.names.len())
+            .filter(|&t| part.sites.iter().any(|&s| a.rows[t][s] != full_mask))
+            .collect();
+        if present.len() < 4 || part.sites.is_empty() {
+            return Ok(None);
+        }
+        let mut counts = BTreeMap::new();
+        for &s in &part.sites {
+            let col: Vec<u32> = present.iter().map(|&t| a.rows[t][s]).collect();
+            *counts.entry(col).or_insert(0) += 1;
+        }
+        let data = Patterns {
+            columns: counts.into_iter().collect(),
+            n: present.len(),
+        };
+        let model = if auto_criterion(&part.model).is_some() {
+            if aa {
+                "LG+G4"
+            } else {
+                "GTR+G4"
+            }
+        } else {
+            part.model.as_str()
+        };
+        let mut block = Block::new(model, data);
+        let mut t = block.data.start_states(states);
+        let mut score = f64::NEG_INFINITY;
+        for pass in 0..8 {
+            let old = score;
+            block.update(&t);
+            score = sweep(&mut t, std::slice::from_ref(&block));
+            if let Some(better) = nni(&t, std::slice::from_ref(&block), &mut score) {
+                t = better;
+            }
+            if pass > 0 && score - old < 1e-5 {
+                break;
+            }
+        }
+        sweep(&mut t, std::slice::from_ref(&block));
+        let local_names: Vec<String> = present.iter().map(|&i| a.names[i].clone()).collect();
+        let nwk = t.newick(&local_names, &Supports::new(), 0);
+        Ok(Some((present, t, nwk)))
+    };
+
+    let fitted: Vec<Option<(Vec<usize>, Tree, String)>> =
+        if loci.len() > 1 && rayon::current_num_threads() > 1 {
+            loci.par_iter()
+                .map(fit_one)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            loci.iter().map(fit_one).collect::<Result<Vec<_>, _>>()?
+        };
+
+    let mut gene_trees = Vec::new();
+    let mut nwk_buf = String::new();
+    for item in fitted.into_iter().flatten() {
+        let (present, gt, nwk) = item;
+        writeln!(nwk_buf, "{nwk}").unwrap();
+        gene_trees.push((present, gt));
+    }
+    fs::write(loci_path, nwk_buf).map_err(|e| format!("failed to write {loci_path}: {e}"))?;
+    let count = gene_trees.len();
+    let gcf = compute_gcf(species, &gene_trees);
+    Ok((gcf, count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +626,37 @@ mod tests {
         let &[cf, d1, d2] = scores.values().next().unwrap();
         assert!(cf > 95.0 && cf > d1 && cf > d2, "{cf} {d1} {d2}");
         assert!((cf + d1 + d2 - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gcf_counts_concordance_discordance_and_missing_taxa() {
+        // Species tree on 4 taxa: (0,1)|(2,3).
+        let sp_a = Alignment::parse(">a\nAAAA\n>b\nAAAA\n>c\nCCCC\n>d\nCCCC\n").unwrap();
+        let species = sp_a.patterns(0).start();
+        let alt1 = Alignment::parse(">a\nAAAA\n>b\nCCCC\n>c\nAAAA\n>d\nCCCC\n")
+            .unwrap()
+            .patterns(0)
+            .start();
+        let alt2 = Alignment::parse(">a\nAAAA\n>b\nCCCC\n>c\nCCCC\n>d\nAAAA\n")
+            .unwrap()
+            .patterns(0)
+            .start();
+        let all4 = vec![0, 1, 2, 3];
+        // 2 concordant + 1 alt1 + 1 alt2 + 1 missing-taxon (3 taxa -> indecisive, ignored).
+        let gene_trees = vec![
+            (all4.clone(), species.clone()),
+            (all4.clone(), species.clone()),
+            (all4.clone(), alt1),
+            (all4, alt2),
+            (vec![0, 1, 2], species.clone()),
+        ];
+        let gcf = compute_gcf(&species, &gene_trees);
+        assert_eq!(gcf.len(), 1);
+        let &(vals, gn) = gcf.values().next().unwrap();
+        assert_eq!(gn, 4);
+        assert!((vals[0] - 50.0).abs() < 1e-9, "gCF={}", vals[0]);
+        assert!((vals[1] - 25.0).abs() < 1e-9, "gDF1={}", vals[1]);
+        assert!((vals[2] - 25.0).abs() < 1e-9, "gDF2={}", vals[2]);
+        assert!((vals[3] - 0.0).abs() < 1e-9, "gDFP={}", vals[3]);
     }
 }
