@@ -19,11 +19,66 @@ use std::{
 
 mod diagnostics;
 mod guided;
-mod matrices;
-mod support;
+pub(crate) mod matrices;
+pub(crate) mod support;
 
 pub fn write_composition_public(path: &str, a: &Alignment, states: usize) -> io::Result<usize> {
     diagnostics::write_composition(path, a, states)
+}
+
+pub(crate) struct PmsfGuide {
+    pub tree: Tree,
+    pub freqs: Vec<[f64; 20]>,
+    pub alpha: Option<f64>,
+    pub pinv: Option<f64>,
+    pub freerate: Option<Vec<(f64, f64)>>,
+    pub mixture_weights: Option<Vec<f64>>,
+}
+
+pub(crate) fn fit_guide_for_pmsf(
+    data: &Patterns,
+    base_model: &str,
+    mixture_model: &str,
+) -> PmsfGuide {
+    let mut base_blocks = vec![Block::new(base_model, data.clone())];
+    let mut tree = data.start_states(20);
+    let mut score = f64::NEG_INFINITY;
+    for pass in 0..8 {
+        let old = score;
+        base_blocks[0].update(&tree);
+        score = sweep(&mut tree, &base_blocks);
+        if let Some(other) = nni(&tree, &base_blocks, &mut score) {
+            tree = other;
+        }
+        if pass > 0 && score - old < 1e-4 {
+            break;
+        }
+    }
+    sweep(&mut tree, &base_blocks);
+
+    let mut mix = Block::new(mixture_model, data.clone());
+    if let Some(al) = base_blocks[0].alpha {
+        mix.alpha = Some(al);
+    }
+    if let Some(p) = base_blocks[0].pinv {
+        mix.pinv = Some(p);
+    }
+    if let Some(fr) = &base_blocks[0].freerate {
+        mix.freerate = Some(fr.clone());
+    }
+    mix.update(&tree);
+    let freqs = mix.posterior_site_frequencies(&tree);
+    let mixture_weights = mix
+        .opt_weights
+        .then(|| mix.kernels.iter().map(|&(_, w)| w).collect());
+    PmsfGuide {
+        tree,
+        freqs,
+        alpha: mix.alpha,
+        pinv: mix.pinv,
+        freerate: mix.freerate,
+        mixture_weights,
+    }
 }
 
 const DNA: [&str; 6] = ["JC69", "K80", "F81", "HKY85", "TN93", "GTR"];
@@ -75,6 +130,7 @@ pub fn canonical(name: &str) -> Result<String, String> {
             "C20" => "C20",
             "C60" => "C60",
             "W" => "W",
+            "PMSF" => "PMSF",
             _ => return Err(format!("invalid modifier in {name}")),
         };
         if !seen.insert(modifier) {
@@ -111,6 +167,11 @@ pub fn canonical(name: &str) -> Result<String, String> {
             "mixture weight optimization +W requires +C10/+C20/+C60 or LGWAG in {name}"
         ));
     }
+    if seen.contains("PMSF") && c_mod.is_none() {
+        return Err(format!(
+            "PMSF approximation +PMSF requires +C10/+C20/+C60 in {name}"
+        ));
+    }
     let mut model = if DNA.contains(&base.as_str()) && seen.remove("F") {
         match base.as_str() {
             "JC69" => "F81",
@@ -121,7 +182,9 @@ pub fn canonical(name: &str) -> Result<String, String> {
     } else {
         base
     };
-    for modifier in ["C10", "C20", "C60", "W", "F", "I", "G4", "R2", "R3", "R4"] {
+    for modifier in [
+        "C10", "C20", "C60", "W", "F", "I", "G4", "R2", "R3", "R4", "PMSF",
+    ] {
         if seen.contains(modifier) {
             model.push('+');
             model.push_str(modifier);
@@ -256,7 +319,7 @@ fn parse(text: &str, n: usize) -> Result<Vec<Part>, String> {
 /// Classical cyclic Jacobi symmetric eigensolver: guaranteed machine-precision
 /// orthogonality even for extreme profile mixtures (e.g., C10/C20) where QR
 /// deflation in `nalgebra::SymmetricEigen` can lose accuracy.
-fn jacobi_eigen(mut a: Mat<f64>) -> (Mat<f64>, VecD) {
+pub(crate) fn jacobi_eigen(mut a: Mat<f64>) -> (Mat<f64>, VecD) {
     let n = a.nrows();
     let mut v = Mat::identity(n, n);
     let diag_scale = a
@@ -436,7 +499,7 @@ fn init_freerate(k: usize) -> Vec<(f64, f64)> {
     normalize_freerate(&mut cats);
     cats
 }
-fn normalize_freerate(cats: &mut [(f64, f64)]) {
+pub(crate) fn normalize_freerate(cats: &mut [(f64, f64)]) {
     for (r, w) in cats.iter_mut() {
         *r = r.clamp(1e-4, 100.0);
         *w = w.clamp(1e-4, 1.0);
@@ -1569,11 +1632,8 @@ impl Block {
     /// EM optimization of mixture component weights on a fixed tree:
     /// computes per-component site log-likelihoods once in parallel, then runs
     /// closed-form EM updates in memory until convergence.
-    fn optimize_mixture_weights(&mut self, t: &Tree) {
+    fn kernel_site_log_likelihoods(&self, t: &Tree) -> Vec<Vec<f64>> {
         let k_count = self.kernels.len();
-        if k_count <= 1 {
-            return;
-        }
         let [a, b] = t.edges[0].ends;
         let length = t.edges[0].length;
         let links = adjacency(t);
@@ -1653,11 +1713,72 @@ impl Block {
             out
         };
 
-        let comp_ll: Vec<Vec<f64>> = if k_count > 1 && rayon::current_num_threads() > 1 {
+        if k_count > 1 && rayon::current_num_threads() > 1 {
             (0..k_count).into_par_iter().map(eval_kernel).collect()
         } else {
             (0..k_count).map(eval_kernel).collect()
-        };
+        }
+    }
+
+    pub(crate) fn posterior_site_frequencies(&self, t: &Tree) -> Vec<[f64; 20]> {
+        let comp_ll = self.kernel_site_log_likelihoods(t);
+        let k_count = self.kernels.len();
+        let m = self.data.columns.len();
+        let log_w: Vec<f64> = self
+            .kernels
+            .iter()
+            .map(|&(_, w)| w.max(1e-12).ln())
+            .collect();
+        let pis: Vec<[f64; 20]> = self
+            .kernels
+            .iter()
+            .map(|(kern, _)| std::array::from_fn(|i| kern.root[i] * kern.root[i]))
+            .collect();
+        let mut out = Vec::with_capacity(m);
+        for j in 0..m {
+            let mut mx = f64::NEG_INFINITY;
+            for k in 0..k_count {
+                let v = log_w[k] + comp_ll[k][j];
+                if v > mx {
+                    mx = v;
+                }
+            }
+            let mut freq = [0.0_f64; 20];
+            if mx.is_finite() {
+                let mut denom = 0.0;
+                for k in 0..k_count {
+                    let post = (log_w[k] + comp_ll[k][j] - mx).exp();
+                    denom += post;
+                    for i in 0..20 {
+                        freq[i] += post * pis[k][i];
+                    }
+                }
+                if denom > 0.0 {
+                    for f in &mut freq {
+                        *f = (*f / denom).max(1e-6);
+                    }
+                } else {
+                    freq = [0.05; 20];
+                }
+            } else {
+                freq = [0.05; 20];
+            }
+            let s: f64 = freq.iter().sum();
+            for f in &mut freq {
+                *f /= s;
+            }
+            out.push(freq);
+        }
+        out
+    }
+
+    fn optimize_mixture_weights(&mut self, t: &Tree) {
+        let k_count = self.kernels.len();
+        if k_count <= 1 {
+            return;
+        }
+        let n_states = self.pi.len();
+        let comp_ll = self.kernel_site_log_likelihoods(t);
 
         let mut weights: Vec<f64> = self.kernels.iter().map(|&(_, w)| w.max(1e-6)).collect();
         let mut next_w = vec![0.0; k_count];
@@ -4533,6 +4654,7 @@ fn auto_full_selects_extended_models_on_guide_tree() {
         scfl: false,
         nj_only: false,
         guided: false,
+        sitefreq: None,
         no_signals: true,
     };
     let mut parts = vec![Part {

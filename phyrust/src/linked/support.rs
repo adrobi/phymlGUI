@@ -3,7 +3,7 @@ use super::*;
 
 /// Transfer Bootstrap Expectation (Lemoine et al., 2018, Nature 556:452-456).
 /// Returns support in [0, 100] keyed by each internal edge's canonical split.
-pub(super) fn tbe(reference: &Tree, boot_trees: &[Tree]) -> BTreeMap<Vec<usize>, f64> {
+pub(crate) fn tbe(reference: &Tree, boot_trees: &[Tree]) -> BTreeMap<Vec<usize>, f64> {
     let n = reference.n;
     if boot_trees.is_empty() || n < 4 {
         return BTreeMap::new();

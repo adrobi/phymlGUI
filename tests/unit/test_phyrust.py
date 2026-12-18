@@ -582,3 +582,56 @@ def test_c60_and_em_weights_verified_against_iqtree(tmp_path):
         iq_c60 = next(float(line.split(':')[1].split()[0]) for line in iq_txt.splitlines()
                       if line.startswith('Log-likelihood of the tree:'))
         assert pr_c60 == pytest.approx(iq_c60, abs=2e-3), f'LG+C60: PhyRust={pr_c60} vs IQ-TREE={iq_c60}'
+
+
+def test_pmsf_and_sitefreq_verified_against_iqtree(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    aa_src = tmp_path / 'pmsf_test.fa'
+    aa_src.write_text(
+        '>a\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK\n'
+        '>b\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVD\n'
+        '>c\nMKTAYVAKQRQISFVKSNFSRQLEERLGLIEVQVPILSRVGDGTQDNLTGAEKAVQVKVK\n'
+        '>d\nMKTAYVAKQRQISFVKSNFSRQLEERLGLIEVQVPILSRVGDGTQDNLTGAEKAVQVKVD\n'
+        '>e\nMRTAYVAKQRQITFVKSNFSRQLDERLGLIEVQVPILSRVGEGTQDNLTGAEKAVQVKIK\n'
+    )
+    params = dict(datatype='aa', model='LG+C20+G4+PMSF', support_method='abayes', mpi_np='2')
+    assert not engine.validate(params, paths)
+    subprocess.run(engine.command(exe, str(aa_src), params), check=True)
+    outputs = engine.outputs(str(aa_src))
+    stats = engine.parse_stats(outputs)
+    assert stats['pmsf'] == 'true'
+    assert stats['support_scale'] == 'fraction'
+    sf_path = Path(str(aa_src) + '.phyrust.sitefreq')
+    assert sf_path.is_file()
+    sf_lines = [l for l in sf_path.read_text(encoding='utf-8').splitlines() if l.strip()]
+    assert len(sf_lines) == 60
+    pr_ll = float(stats['lnL'])
+    alpha = float(stats['gamma'])
+
+    # Reload exported .sitefreq via --sitefreq and verify identical likelihood.
+    aa_copy = tmp_path / 'pmsf_reload.fa'
+    aa_copy.write_text(aa_src.read_text(encoding='utf-8'), encoding='utf-8')
+    subprocess.run(
+        [exe, str(aa_copy), '--datatype', 'aa', '--model', 'LG+G4', '--sitefreq', str(sf_path), '--no-signals'],
+        check=True,
+    )
+    reload_ll = float(engine.parse_stats(engine.outputs(str(aa_copy)))['lnL'])
+    assert reload_ll == pytest.approx(pr_ll, abs=1e-2)
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    if iqtree:
+        prefix = str(tmp_path / 'iq_pmsf')
+        subprocess.run(
+            [iqtree, '-s', str(aa_src), '-m', f'LG+G4{{{alpha:.8f}}}',
+             '-fs', str(sf_path), '-te', outputs.tree, '-blfix', '-pre', prefix, '-redo', '-quiet'],
+            capture_output=True, text=True, check=True,
+        )
+        iq_txt = Path(prefix + '.iqtree').read_text(encoding='utf-8')
+        iq_ll = next(float(line.split(':')[1].split()[0]) for line in iq_txt.splitlines()
+                     if line.startswith('Log-likelihood of the tree:'))
+        assert pr_ll == pytest.approx(iq_ll, abs=1e-3), f'PMSF: PhyRust={pr_ll} vs IQ-TREE={iq_ll}'

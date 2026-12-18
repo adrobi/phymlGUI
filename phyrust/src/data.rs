@@ -142,6 +142,30 @@ impl Alignment {
             n: self.rows.len(),
         }
     }
+    pub fn pattern_map(&self) -> (Patterns, Vec<usize>) {
+        let mut counts: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
+        let sites = self.rows[0].len();
+        let mut raw_cols: Vec<Vec<u32>> = Vec::with_capacity(sites);
+        for i in 0..sites {
+            let col: Vec<u32> = self.rows.iter().map(|r| r[i]).collect();
+            *counts.entry(col.clone()).or_insert(0) += 1;
+            raw_cols.push(col);
+        }
+        let mut index_of: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
+        let mut columns = Vec::with_capacity(counts.len());
+        for (idx, (col, w)) in counts.into_iter().enumerate() {
+            index_of.insert(col.clone(), idx);
+            columns.push((col, w));
+        }
+        let site_to_pattern: Vec<usize> = raw_cols.iter().map(|c| index_of[c]).collect();
+        (
+            Patterns {
+                columns,
+                n: self.rows.len(),
+            },
+            site_to_pattern,
+        )
+    }
 }
 
 impl Patterns {

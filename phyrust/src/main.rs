@@ -1,6 +1,7 @@
 mod data;
 mod linked;
 mod ml;
+mod pmsf;
 mod selection;
 mod signal;
 mod simd;
@@ -54,6 +55,9 @@ struct Args {
     /// Use --starts to set the maximum number of starts.
     #[arg(long)]
     guided: bool,
+    /// Load per-site amino-acid equilibrium frequencies (IQ-TREE .sitefreq format) for PMSF.
+    #[arg(long)]
+    sitefreq: Option<String>,
     /// Skip writing the quartet site concordance and composition reports.
     #[arg(long)]
     no_signals: bool,
@@ -87,7 +91,7 @@ fn parse_model(value: &str) -> Result<String, String> {
     if matches!(base, "JC69" | "K80" | "HKY85" | "GTR" | "F81" | "TN93") {
         Ok(canon)
     } else {
-        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, AUTO-FULL(-BIC/-AIC/-AICc), PARTITIONED, DNA (JC69, K80, HKY85, F81, TN93, GTR, UNREST), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam) with optional +C10/+C20/+C60, +W, +F, +I, +G4 or +R2/+R3/+R4".into())
+        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, AUTO-FULL(-BIC/-AIC/-AICc), PARTITIONED, DNA (JC69, K80, HKY85, F81, TN93, GTR, UNREST), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam) with optional +C10/+C20/+C60, +W, +PMSF, +F, +I, +G4 or +R2/+R3/+R4".into())
     }
 }
 
@@ -115,6 +119,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_global()?;
     if args.model.starts_with("UNREST") {
         return unrest::run(&args, now);
+    }
+    if args.model.contains("+PMSF") || args.sitefreq.is_some() {
+        return pmsf::run(&args, now);
     }
     if args.model == "PARTITIONED"
         || linked::protein(&args.model)
