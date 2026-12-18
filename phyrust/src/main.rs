@@ -55,6 +55,9 @@ struct Args {
     /// Fit per-partition ML gene trees (.loci.treefile) and compute gene concordance factors (gCF).
     #[arg(long)]
     gcf: bool,
+    /// Reconstruct empirical Bayes marginal ancestral sequences (.state, .asr.fa, .asr.treefile).
+    #[arg(long)]
+    asr: bool,
     #[arg(long)]
     nj_only: bool,
     /// Protein SPR: prioritize ambiguous/conflicting edges and stop converged starts early.
@@ -137,6 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || args.model.starts_with("AUTO-FULL")
         || args.proportional
         || args.scfl
+        || args.asr
         || args.support != "bootstrap"
         || (args.model.starts_with("AUTO-") && args.datatype.as_deref() == Some("aa"))
     {

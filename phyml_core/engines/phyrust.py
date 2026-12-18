@@ -97,6 +97,8 @@ class PhyRust(Engine):
                 cmd.append('--gcf')
         if params.get('phyrust_scfl'):
             cmd.append('--scfl')
+        if params.get('phyrust_asr'):
+            cmd.append('--asr')
         method = param_text(params, 'support_method', '0')
         if method == 'bootstrap':
             cmd.extend(['--bootstrap', param_text(params, 'bootstrap_replicates', '100')])

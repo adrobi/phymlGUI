@@ -3884,6 +3884,13 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     if need_boot {
         fs::write(format!("{prefix}.boot"), trees)?;
     }
+    if args.asr {
+        let n_nodes = diagnostics::write_asr(&prefix, &a, &parts, &b, &tree, aa)?;
+        writeln!(
+            stats,
+            "asr_nodes={n_nodes}\nasr_state={prefix}.state\nasr_fasta={prefix}.asr.fa\nasr_tree={prefix}.asr.treefile"
+        )?;
+    }
     if !args.no_signals {
         let scfl_map = if args.scfl && b.len() == 1 {
             Some(diagnostics::scf_likelihood(&tree, &b[0]))
@@ -5047,6 +5054,7 @@ fn auto_full_selects_extended_models_on_guide_tree() {
         merge_partitions: false,
         scfl: false,
         gcf: false,
+        asr: false,
         nj_only: false,
         guided: false,
         sitefreq: None,
@@ -5178,6 +5186,7 @@ fn greedy_partition_merge_combines_identical_and_separates_divergent() {
         merge_partitions: true,
         scfl: false,
         gcf: false,
+        asr: false,
         nj_only: false,
         guided: false,
         sitefreq: None,

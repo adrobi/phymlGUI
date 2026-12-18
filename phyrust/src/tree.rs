@@ -480,6 +480,37 @@ impl Tree {
         }
         format!("{};", render(self, self.n, usize::MAX, names, labels))
     }
+    pub fn newick_named_nodes(&self, names: &[String], node_names: &[String]) -> String {
+        fn render(
+            t: &Tree,
+            u: usize,
+            parent: usize,
+            names: &[String],
+            node_names: &[String],
+        ) -> String {
+            if u < t.n {
+                let s = &names[u];
+                return if s.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c)) {
+                    s.clone()
+                } else {
+                    format!("'{}'", s.replace('\'', "''"))
+                };
+            }
+            let parts = t
+                .children(u, parent)
+                .map(|(v, i)| {
+                    format!(
+                        "{}:{:.10}",
+                        render(t, v, u, names, node_names),
+                        t.edges[i].length
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("({parts}){}", node_names[u - t.n])
+        }
+        format!("{};", render(self, self.n, usize::MAX, names, node_names))
+    }
 }
 
 impl Tree {

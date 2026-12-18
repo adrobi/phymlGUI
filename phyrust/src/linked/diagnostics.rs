@@ -591,6 +591,425 @@ pub(super) fn fit_locus_trees_and_gcf(
     Ok((gcf, count))
 }
 
+/// Empirical Bayes marginal Ancestral Sequence Reconstruction (Yang, Kumar & Nei, 1995)
+/// in O(n) per rate/profile class via postorder + preorder message passing.
+/// Returns `post[u - n][pat_idx][state]` normalized to sum to 1.0 for every internal node `u`.
+pub(super) fn compute_asr_block(tree: &Tree, block: &Block) -> Vec<Vec<Vec<f64>>> {
+    let n = tree.n;
+    let n_internal = n.saturating_sub(2);
+    let m = block.data.columns.len();
+    let n_states = block.pi.len();
+    if n_internal == 0 || m == 0 {
+        return Vec::new();
+    }
+    let links = adjacency(tree);
+    let rate_classes = block.rate_classes();
+    let part_rate = block.part_rate;
+    let pinv = block.pinv.unwrap_or(0.0);
+
+    // Per-class node marginal tables: for each class c, returns
+    // `node_vec[u - n][j]` (rescaled state vector) and `node_scale[u - n][j]` (log scale).
+    type ClassNodeResult = (Vec<Vec<Vec<f64>>>, Vec<Vec<f64>>);
+
+    let eval_class = |&(kernel_idx, rate, weight): &(usize, f64, f64)| -> ClassNodeResult {
+        let kernel = block.matrix(kernel_idx);
+        let pi_k: Vec<f64> = kernel.root.iter().map(|&r| r * r).collect();
+        let eff_rate = rate * part_rate;
+        let log_w = weight.ln();
+        let mats: Vec<Mat<f64>> = tree
+            .edges
+            .iter()
+            .map(|e| kernel.projection(e.length * eff_rate))
+            .collect();
+        let n_slots = tree.edges.len() * 2;
+        // slot = 2*e + (ends[1] == v) stores projected message P(t_e * r) * L[v <- u] and its log scale.
+        let mut proj_vals: Vec<Option<Mat<f64>>> = vec![None; n_slots];
+        let mut proj_scales: Vec<Vec<f64>> = vec![Vec::new(); n_slots];
+
+        let project_tip = |tip: usize, p: &Mat<f64>| -> Mat<f64> {
+            let mut out = Mat::<f64>::zeros(n_states, m);
+            for (j, (col, _)) in block.data.columns.iter().enumerate() {
+                let mut bits = col[tip] & ((1u32 << n_states) - 1);
+                if bits.is_power_of_two() {
+                    let s = bits.trailing_zeros() as usize;
+                    for i in 0..n_states {
+                        out[(i, j)] = p[(i, s)];
+                    }
+                } else {
+                    while bits != 0 {
+                        let s = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        for i in 0..n_states {
+                            out[(i, j)] += p[(i, s)];
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let combine_and_project = |v1: usize,
+                                   s1: usize,
+                                   v2: usize,
+                                   s2: usize,
+                                   edge_out: usize,
+                                   pvals: &[Option<Mat<f64>>],
+                                   pscales: &[Vec<f64>]|
+         -> (Mat<f64>, Vec<f64>) {
+            let m1 = pvals[s1].as_ref().unwrap();
+            let m2 = pvals[s2].as_ref().unwrap();
+            let mut raw = Mat::<f64>::zeros(n_states, m);
+            let mut scale = vec![0.0; m];
+            for j in 0..m {
+                let mut sc = 0.0;
+                if v1 >= n {
+                    sc += pscales[s1][j];
+                }
+                if v2 >= n {
+                    sc += pscales[s2][j];
+                }
+                let mut mx = 0.0_f64;
+                for i in 0..n_states {
+                    let val = m1[(i, j)] * m2[(i, j)];
+                    raw[(i, j)] = val;
+                    if val > mx {
+                        mx = val;
+                    }
+                }
+                if mx > 0.0 {
+                    let inv = 1.0 / mx;
+                    for i in 0..n_states {
+                        raw[(i, j)] *= inv;
+                    }
+                    sc += mx.ln();
+                }
+                scale[j] = sc;
+            }
+            let projected = &mats[edge_out] * &raw;
+            (projected, scale)
+        };
+
+        type CombineFn<'a> = &'a dyn Fn(
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            &[Option<Mat<f64>>],
+            &[Vec<f64>],
+        ) -> (Mat<f64>, Vec<f64>);
+
+        // Pass 1 (postorder): compute projected messages toward root = n.
+        #[allow(clippy::too_many_arguments)]
+        fn postorder(
+            tree: &Tree,
+            links: &[[(usize, usize); 3]],
+            mats: &[Mat<f64>],
+            project_tip: &dyn Fn(usize, &Mat<f64>) -> Mat<f64>,
+            combine: CombineFn<'_>,
+            pvals: &mut [Option<Mat<f64>>],
+            pscales: &mut [Vec<f64>],
+            u: usize,
+            parent: usize,
+            parent_edge: usize,
+        ) {
+            if u < tree.n {
+                let dst = 2 * parent_edge + usize::from(tree.edges[parent_edge].ends[1] == u);
+                pvals[dst] = Some(project_tip(u, &mats[parent_edge]));
+                return;
+            }
+            let mut kids = [(0usize, 0usize); 3];
+            let mut count = 0usize;
+            for &(v, e) in &links[u - tree.n] {
+                if v != parent {
+                    kids[count] = (v, e);
+                    count += 1;
+                }
+            }
+            for &(v, e) in &kids[..count] {
+                postorder(
+                    tree,
+                    links,
+                    mats,
+                    project_tip,
+                    combine,
+                    pvals,
+                    pscales,
+                    v,
+                    u,
+                    e,
+                );
+            }
+            if parent != usize::MAX {
+                let [(v1, e1), (v2, e2)] = [kids[0], kids[1]];
+                let s1 = 2 * e1 + usize::from(tree.edges[e1].ends[1] == v1);
+                let s2 = 2 * e2 + usize::from(tree.edges[e2].ends[1] == v2);
+                let (proj, sc) = combine(v1, s1, v2, s2, parent_edge, pvals, pscales);
+                let dst = 2 * parent_edge + usize::from(tree.edges[parent_edge].ends[1] == u);
+                pvals[dst] = Some(proj);
+                pscales[dst] = sc;
+            }
+        }
+
+        // Pass 2 (preorder): compute projected messages away from root = n.
+        #[allow(clippy::too_many_arguments)]
+        fn preorder(
+            tree: &Tree,
+            links: &[[(usize, usize); 3]],
+            combine: CombineFn<'_>,
+            pvals: &mut [Option<Mat<f64>>],
+            pscales: &mut [Vec<f64>],
+            u: usize,
+            parent: usize,
+        ) {
+            if u < tree.n {
+                return;
+            }
+            let nbrs = links[u - tree.n];
+            for idx in 0..3 {
+                let (c, ec) = nbrs[idx];
+                if c == parent {
+                    continue;
+                }
+                let (v1, e1) = nbrs[(idx + 1) % 3];
+                let (v2, e2) = nbrs[(idx + 2) % 3];
+                let s1 = 2 * e1 + usize::from(tree.edges[e1].ends[1] == v1);
+                let s2 = 2 * e2 + usize::from(tree.edges[e2].ends[1] == v2);
+                let (proj, sc) = combine(v1, s1, v2, s2, ec, pvals, pscales);
+                let dst = 2 * ec + usize::from(tree.edges[ec].ends[1] == u);
+                pvals[dst] = Some(proj);
+                pscales[dst] = sc;
+                preorder(tree, links, combine, pvals, pscales, c, u);
+            }
+        }
+
+        postorder(
+            tree,
+            &links,
+            &mats,
+            &project_tip,
+            &combine_and_project,
+            &mut proj_vals,
+            &mut proj_scales,
+            n,
+            usize::MAX,
+            0,
+        );
+        preorder(
+            tree,
+            &links,
+            &combine_and_project,
+            &mut proj_vals,
+            &mut proj_scales,
+            n,
+            usize::MAX,
+        );
+
+        // Combine all 3 incident projected messages + pi_k at each internal node u.
+        let mut node_vecs = Vec::with_capacity(n_internal);
+        let mut node_scales = Vec::with_capacity(n_internal);
+        for u in n..(2 * n - 2) {
+            let nbrs = links[u - n];
+            let s0 = 2 * nbrs[0].1 + usize::from(tree.edges[nbrs[0].1].ends[1] == nbrs[0].0);
+            let s1 = 2 * nbrs[1].1 + usize::from(tree.edges[nbrs[1].1].ends[1] == nbrs[1].0);
+            let s2 = 2 * nbrs[2].1 + usize::from(tree.edges[nbrs[2].1].ends[1] == nbrs[2].0);
+            let m0 = proj_vals[s0].as_ref().unwrap();
+            let m1 = proj_vals[s1].as_ref().unwrap();
+            let m2 = proj_vals[s2].as_ref().unwrap();
+            let mut vecs = Vec::with_capacity(m);
+            let mut scales = Vec::with_capacity(m);
+            for j in 0..m {
+                let mut sc = log_w;
+                if nbrs[0].0 >= n {
+                    sc += proj_scales[s0][j];
+                }
+                if nbrs[1].0 >= n {
+                    sc += proj_scales[s1][j];
+                }
+                if nbrs[2].0 >= n {
+                    sc += proj_scales[s2][j];
+                }
+                let mut v = vec![0.0; n_states];
+                let mut mx = 0.0_f64;
+                for i in 0..n_states {
+                    let val = pi_k[i] * m0[(i, j)] * m1[(i, j)] * m2[(i, j)];
+                    v[i] = val;
+                    if val > mx {
+                        mx = val;
+                    }
+                }
+                if mx > 0.0 {
+                    let inv = 1.0 / mx;
+                    for x in &mut v {
+                        *x *= inv;
+                    }
+                    sc += mx.ln();
+                } else {
+                    sc = f64::NEG_INFINITY;
+                }
+                vecs.push(v);
+                scales.push(sc);
+            }
+            node_vecs.push(vecs);
+            node_scales.push(scales);
+        }
+        (node_vecs, node_scales)
+    };
+
+    let class_results: Vec<ClassNodeResult> =
+        if rate_classes.len() > 1 && rayon::current_num_threads() > 1 {
+            rate_classes.par_iter().map(eval_class).collect()
+        } else {
+            rate_classes.iter().map(eval_class).collect()
+        };
+
+    // Marginalize across rate/profile classes + optional invariant (+I) class.
+    let all_bits = (1u32 << n_states) - 1;
+    let shared_masks: Vec<u32> = if pinv > 0.0 {
+        block
+            .data
+            .columns
+            .iter()
+            .map(|(col, _)| col.iter().fold(all_bits, |acc, &x| acc & x))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let log_pinv = if pinv > 0.0 {
+        pinv.ln()
+    } else {
+        f64::NEG_INFINITY
+    };
+
+    let mut post = vec![vec![vec![0.0; n_states]; m]; n_internal];
+    for u_idx in 0..n_internal {
+        for j in 0..m {
+            let mut max_sc = f64::NEG_INFINITY;
+            for (_, scales) in &class_results {
+                max_sc = max_sc.max(scales[u_idx][j]);
+            }
+            if pinv > 0.0 && shared_masks[j] != 0 {
+                max_sc = max_sc.max(log_pinv);
+            }
+            let dst = &mut post[u_idx][j];
+            if max_sc.is_finite() {
+                for (vecs, scales) in &class_results {
+                    let sc = scales[u_idx][j];
+                    if sc.is_finite() {
+                        let factor = (sc - max_sc).exp();
+                        for (d, &v) in dst.iter_mut().zip(&vecs[u_idx][j]) {
+                            *d += factor * v;
+                        }
+                    }
+                }
+                if pinv > 0.0 && shared_masks[j] != 0 {
+                    let factor = (log_pinv - max_sc).exp();
+                    let mask = shared_masks[j];
+                    for (i, d) in dst.iter_mut().enumerate() {
+                        if mask & (1u32 << i) != 0 {
+                            *d += factor * block.pi[i];
+                        }
+                    }
+                }
+            }
+            let total: f64 = dst.iter().sum();
+            if total > 0.0 && total.is_finite() {
+                let inv = 1.0 / total;
+                for d in dst.iter_mut() {
+                    *d *= inv;
+                }
+            } else {
+                let uniform = 1.0 / n_states as f64;
+                dst.fill(uniform);
+            }
+        }
+    }
+    post
+}
+
+/// Write IQ-TREE-compatible `<prefix>.state`, `<prefix>.asr.fa`, and `<prefix>.asr.treefile`.
+pub(super) fn write_asr(
+    prefix: &str,
+    a: &Alignment,
+    parts: &[Part],
+    blocks: &[Block],
+    tree: &Tree,
+    aa: bool,
+) -> io::Result<usize> {
+    let n_internal = tree.n.saturating_sub(2);
+    if n_internal == 0 {
+        return Ok(0);
+    }
+    let alphabet: Vec<char> = if aa {
+        crate::data::AMINO.chars().collect()
+    } else {
+        vec!['A', 'C', 'G', 'T']
+    };
+    let n_states = alphabet.len();
+    let total_sites = a.rows[0].len();
+    let node_names: Vec<String> = (1..=n_internal).map(|i| format!("Node{i}")).collect();
+
+    // Map every site in [0..total_sites) to its partition and pattern posterior vector.
+    let mut site_post: Vec<Vec<Vec<f64>>> =
+        vec![vec![vec![0.0; n_states]; total_sites]; n_internal];
+    for (part, block) in parts.iter().zip(blocks) {
+        let post = compute_asr_block(tree, block);
+        let mut col_to_pat: BTreeMap<&[u32], usize> = BTreeMap::new();
+        for (pat_idx, (col, _)) in block.data.columns.iter().enumerate() {
+            col_to_pat.insert(col.as_slice(), pat_idx);
+        }
+        let mut col_buf = vec![0u32; a.names.len()];
+        for &site in &part.sites {
+            for (t, row) in a.rows.iter().enumerate() {
+                col_buf[t] = row[site];
+            }
+            if let Some(&pat_idx) = col_to_pat.get(col_buf.as_slice()) {
+                for u_idx in 0..n_internal {
+                    site_post[u_idx][site].clone_from(&post[u_idx][pat_idx]);
+                }
+            }
+        }
+    }
+
+    // 1. Write <prefix>.asr.treefile with Node1..Node{n-2} internal node labels.
+    let asr_nwk = tree.newick_named_nodes(&a.names, &node_names);
+    fs::write(format!("{prefix}.asr.treefile"), asr_nwk)?;
+
+    // 2. Write <prefix>.state (IQ-TREE 2 format) and <prefix>.asr.fa.
+    use std::io::Write as IoWrite;
+    let mut state_out = std::io::BufWriter::new(fs::File::create(format!("{prefix}.state"))?);
+    let mut fasta_out = std::io::BufWriter::new(fs::File::create(format!("{prefix}.asr.fa"))?);
+    write!(state_out, "Node\tSite\tState")?;
+    for &ch in &alphabet {
+        write!(state_out, "\tp_{ch}")?;
+    }
+    writeln!(state_out)?;
+
+    for (u_idx, node_name) in node_names.iter().enumerate() {
+        writeln!(fasta_out, ">{node_name}")?;
+        let mut seq = String::with_capacity(total_sites);
+        for (site, probs) in site_post[u_idx].iter().enumerate() {
+            let best_s = probs
+                .iter()
+                .enumerate()
+                .max_by(|x, y| x.1.total_cmp(y.1))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let ch = alphabet[best_s];
+            seq.push(ch);
+            write!(state_out, "{node_name}\t{}\t{ch}", site + 1)?;
+            for &p in probs {
+                write!(state_out, "\t{p:.5}")?;
+            }
+            writeln!(state_out)?;
+        }
+        writeln!(fasta_out, "{seq}")?;
+    }
+    state_out.flush()?;
+    fasta_out.flush()?;
+    Ok(n_internal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,5 +1077,48 @@ mod tests {
         assert!((vals[1] - 25.0).abs() < 1e-9, "gDF1={}", vals[1]);
         assert!((vals[2] - 25.0).abs() < 1e-9, "gDF2={}", vals[2]);
         assert!((vals[3] - 0.0).abs() < 1e-9, "gDFP={}", vals[3]);
+    }
+
+    #[test]
+    fn asr_recovers_conserved_and_clade_specific_ancestral_states() {
+        // 4 taxa ((a,b),(c,d)):
+        // site 0: A,A,A,A -> both internal nodes must be A (> 0.99)
+        // site 1: A,A,G,G -> (a,b) ancestor ~ A, (c,d) ancestor ~ G
+        let a = Alignment::parse(">a\nAAACCCTTT\n>b\nAAACCCTTT\n>c\nAGGCCCTTT\n>d\nAGGCCCTTT\n")
+            .unwrap();
+        let data = a.patterns(0);
+        let block = Block::new("JC69+G4", data.clone());
+        let mut t = data.start();
+        sweep(&mut t, std::slice::from_ref(&block));
+        let post = compute_asr_block(&t, &block);
+        assert_eq!(post.len(), 2);
+        // Every node/pattern posterior must sum to 1.0.
+        for node_p in &post {
+            for pat_p in node_p {
+                let s: f64 = pat_p.iter().sum();
+                assert!((s - 1.0).abs() < 1e-10, "sum={s}");
+            }
+        }
+        // Check end-to-end file output.
+        let tmp = std::env::temp_dir().join("phyrust_asr_unit");
+        let pfx = tmp.to_str().unwrap();
+        let parts = vec![Part {
+            name: "all".into(),
+            model: "JC69+G4".into(),
+            sites: (0..9).collect(),
+        }];
+        let n_nodes = write_asr(pfx, &a, &parts, std::slice::from_ref(&block), &t, false).unwrap();
+        assert_eq!(n_nodes, 2);
+        let fa = fs::read_to_string(format!("{pfx}.asr.fa")).unwrap();
+        let st = fs::read_to_string(format!("{pfx}.state")).unwrap();
+        let tr = fs::read_to_string(format!("{pfx}.asr.treefile")).unwrap();
+        for ext in [".asr.fa", ".state", ".asr.treefile"] {
+            let _ = fs::remove_file(format!("{pfx}{ext}"));
+        }
+        assert!(fa.contains(">Node1") && fa.contains(">Node2"));
+        assert!(st.starts_with("Node\tSite\tState\tp_A\tp_C\tp_G\tp_T\n"));
+        assert!(tr.contains("Node1") && tr.contains("Node2"));
+        // One node should reconstruct AAACCCTTT and the other AGGCCCTTT.
+        assert!(fa.contains("AAACCCTTT") && fa.contains("AGGCCCTTT"), "{fa}");
     }
 }

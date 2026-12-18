@@ -749,3 +749,80 @@ def test_gcf_verified_against_iqtree(tmp_path):
             assert pr[1][1] == pytest.approx(iq[1][1], abs=0.05), f'gDF {pr} vs {iq}'
             assert pr[2] == pytest.approx(iq[2], abs=0.05), f'gDFP {pr} vs {iq}'
             assert pr[3] == iq[3], f'gN {pr} vs {iq}'
+
+
+def test_asr_verified_against_iqtree(tmp_path):
+    from Bio import Phylo
+
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    def parse_state(path):
+        rows = {}
+        for line in Path(path).read_text(encoding='utf-8').splitlines():
+            if not line.strip() or line.startswith('#') or line.startswith('Node\t'):
+                continue
+            cols = line.split('\t')
+            rows[(cols[0], int(cols[1]))] = [float(x) for x in cols[3:]]
+        return rows
+
+    def node_signatures(nwk_path):
+        t = Phylo.read(str(nwk_path), 'newick')
+        all_tips = {c.name for c in t.get_terminals()}
+        sigs = {}
+        for c in t.get_nonterminals():
+            if not c.name:
+                continue
+            parts = []
+            child_tips = set()
+            for ch in c.clades:
+                s = frozenset(x.name for x in ch.get_terminals())
+                parts.append(s)
+                child_tips |= s
+            rem = frozenset(all_tips - child_tips)
+            if rem:
+                parts.append(rem)
+            sigs[frozenset(parts)] = c.name
+        return sigs
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    cases = [
+        ('dna', 'nt', 'JC69+G4',
+         '>a\nACGTACGTAAAACCCC\n>b\nACGTACGTAAGACCCC\n>c\nTGCAACGTGGGGCCCC\n>d\nTGCAACGTGGGGCCCT\n>e\nTTCAACGTGGGGTTCT\n'),
+        ('aa', 'aa', 'LG+G4',
+         '>a\nMKTAYIAKQRQISFV\n>b\nMKTAYIAKQRQISFD\n>c\nMKTAYVAKQRQISFV\n>d\nMKTAYVAKQRQISFD\n>e\nMRTAYVAKQRQITFV\n'),
+    ]
+    for tag, dt, model, fa in cases:
+        src = tmp_path / f'{tag}_asr.fa'
+        src.write_text(fa, encoding='utf-8')
+        params = dict(datatype=dt, model=model, phyrust_asr=True, support_method='0', mpi_np='2')
+        assert not engine.validate(params, paths)
+        subprocess.run(engine.command(exe, str(src), params), check=True)
+        outputs = engine.outputs(str(src))
+        stats = engine.parse_stats(outputs)
+        assert int(stats['asr_nodes']) == 3
+        state_file = Path(str(src) + '.phyrust.state')
+        asr_fa = Path(str(src) + '.phyrust.asr.fa')
+        asr_tree = Path(str(src) + '.phyrust.asr.treefile')
+        assert state_file.is_file() and asr_fa.is_file() and asr_tree.is_file()
+        if iqtree:
+            alpha = float(stats['gamma'])
+            base = model.split('+')[0]
+            pre = str(tmp_path / f'iq_asr_{tag}')
+            subprocess.run(
+                [iqtree, '-s', str(src), '-m', f'{base}+G4{{{alpha:.8f}}}',
+                 '-te', outputs.tree, '-blfix', '-asr', '-pre', pre, '-redo', '-quiet'],
+                capture_output=True, text=True, check=True,
+            )
+            pr_sigs = node_signatures(asr_tree)
+            iq_sigs = node_signatures(pre + '.treefile')
+            pr_st = parse_state(state_file)
+            iq_st = parse_state(pre + '.state')
+            n_sites = len(fa.splitlines()[1])
+            for sig, pr_name in pr_sigs.items():
+                iq_name = iq_sigs[sig]
+                for site in range(1, n_sites + 1):
+                    assert pr_st[(pr_name, site)] == pytest.approx(iq_st[(iq_name, site)], abs=1e-4)
