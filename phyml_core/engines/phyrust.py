@@ -25,8 +25,9 @@ class PhyRust(Engine):
         if datatype == 'aa':
             standard = [base + freq + suffix for base in _AA_BASES
                         for freq in ('', '+F') for suffix in _RATE_SUFFIXES]
-            mixtures = [base + mix + suffix for base in _AA_BASES if base != 'LGWAG'
-                        for mix in ('+C10', '+C20') for suffix in _RATE_SUFFIXES]
+            mixtures = [base + mix + opt_w + suffix for base in _AA_BASES if base != 'LGWAG'
+                        for mix in ('+C10', '+C20', '+C60')
+                        for opt_w in ('', '+W') for suffix in _RATE_SUFFIXES]
             return standard + mixtures + auto
         if datatype != 'nt':
             return []

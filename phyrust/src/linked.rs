@@ -73,6 +73,8 @@ pub fn canonical(name: &str) -> Result<String, String> {
             "R4" => "R4",
             "C10" => "C10",
             "C20" => "C20",
+            "C60" => "C60",
+            "W" => "W",
             _ => return Err(format!("invalid modifier in {name}")),
         };
         if !seen.insert(modifier) {
@@ -97,12 +99,17 @@ pub fn canonical(name: &str) -> Result<String, String> {
     if c_mod.is_some() {
         if !matrices::is_protein_base(&base) || base == "LGWAG" {
             return Err(format!(
-                "profile mixture +C10/+C20 requires a single protein matrix in {name}"
+                "profile mixture +C10/+C20/+C60 requires a single protein matrix in {name}"
             ));
         }
         if seen.contains("F") {
-            return Err(format!("cannot combine +C10/+C20 with +F in {name}"));
+            return Err(format!("cannot combine +C10/+C20/+C60 with +F in {name}"));
         }
+    }
+    if seen.contains("W") && c_mod.is_none() && base != "LGWAG" {
+        return Err(format!(
+            "mixture weight optimization +W requires +C10/+C20/+C60 or LGWAG in {name}"
+        ));
     }
     let mut model = if DNA.contains(&base.as_str()) && seen.remove("F") {
         match base.as_str() {
@@ -114,7 +121,7 @@ pub fn canonical(name: &str) -> Result<String, String> {
     } else {
         base
     };
-    for modifier in ["C10", "C20", "F", "I", "G4", "R2", "R3", "R4"] {
+    for modifier in ["C10", "C20", "C60", "W", "F", "I", "G4", "R2", "R3", "R4"] {
         if seen.contains(modifier) {
             model.push('+');
             model.push_str(modifier);
@@ -147,10 +154,26 @@ fn parameters(model: &str) -> usize {
         _ => 0,
     };
     let fr = freerate_count(model).map(|k| 2 * k - 2).unwrap_or(0);
+    let mix_w = if model.contains("+W") {
+        if model.contains("+C60") {
+            59
+        } else if model.contains("+C20") {
+            19
+        } else if model.contains("+C10") {
+            9
+        } else if base == "LGWAG" {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     n + 19 * usize::from(model.contains("+F"))
         + usize::from(model.contains("+I"))
         + usize::from(model.contains("+G4"))
         + fr
+        + mix_w
 }
 
 #[derive(Clone)]
@@ -391,6 +414,7 @@ struct Block {
     tips: Vec<u32>,
     kernels: Vec<(Kernel, f64)>,
     mixture: Option<&'static str>,
+    opt_weights: bool,
     pi: Vec<f64>,
     rates: Vec<f64>,
     groups: Vec<Vec<usize>>,
@@ -450,6 +474,7 @@ impl Block {
             let k_wag = wag.kernels.remove(0).0;
             lg.kernels = vec![(k_lg, 0.5), (k_wag, 0.5)];
             lg.mixture = Some("LG:0.5,WAG:0.5");
+            lg.opt_weights = model.contains("+W");
             return lg;
         }
         let (mut pi, rates) = if let Some((pi, r)) = matrices::load_table(name) {
@@ -469,7 +494,9 @@ impl Block {
             "GTR" => (0..5).map(|i| vec![i]).collect(),
             _ => vec![],
         };
-        let profile_mix = if model.contains("+C20") {
+        let profile_mix = if model.contains("+C60") {
+            Some("C60")
+        } else if model.contains("+C20") {
             Some("C20")
         } else if model.contains("+C10") {
             Some("C10")
@@ -534,6 +561,7 @@ impl Block {
             concurrent_starts: 1,
             kernels,
             mixture,
+            opt_weights: model.contains("+W"),
             data,
             tips,
             pi,
@@ -1538,7 +1566,170 @@ impl Block {
         }
         total
     }
+    /// EM optimization of mixture component weights on a fixed tree:
+    /// computes per-component site log-likelihoods once in parallel, then runs
+    /// closed-form EM updates in memory until convergence.
+    fn optimize_mixture_weights(&mut self, t: &Tree) {
+        let k_count = self.kernels.len();
+        if k_count <= 1 {
+            return;
+        }
+        let [a, b] = t.edges[0].ends;
+        let length = t.edges[0].length;
+        let links = adjacency(t);
+        let pinv = self.pinv.unwrap_or(0.0);
+        let var = 1.0 - pinv;
+        let base_rates: Vec<(f64, f64)> = if let Some(fr) = &self.freerate {
+            fr.iter().map(|&(r, w)| (r / var, w * var)).collect()
+        } else if let Some(al) = self.alpha {
+            let means = crate::ml::gamma_means(al);
+            let w = var / 4.0;
+            means.into_iter().map(|r| (r / var, w)).collect()
+        } else {
+            vec![(1.0 / var, var)]
+        };
+        let part_rate = self.part_rate;
+        let m = self.data.columns.len();
+        let n_states = self.pi.len();
+
+        // Compute per-kernel marginal site log-likelihood log P(site j | kernel k) (without w_k).
+        let eval_kernel = |k_idx: usize| -> Vec<f64> {
+            let kernel = &self.kernels[k_idx].0;
+            let pi_k: Vec<f64> = kernel.root.iter().map(|&r| r * r).collect();
+            let mut rate_logs: Vec<Vec<f64>> = Vec::with_capacity(base_rates.len());
+            for &(r, rw) in &base_rates {
+                let mut scale = vec![rw.ln(); m];
+                let mut pruning = Pruning {
+                    block: self,
+                    kernel,
+                    tree: t,
+                    links: &links,
+                    rate: r * part_rate,
+                    scale: &mut scale,
+                };
+                let xa = pruning.plain(a, b);
+                let xb_raw = (b >= t.n).then(|| pruning.plain(b, a));
+                let xb = pruning.project(b, length, xb_raw.as_ref());
+                let mut logs = Vec::with_capacity(m);
+                for (j, &s) in scale.iter().enumerate() {
+                    let mut sum = 0.0;
+                    for i in 0..n_states {
+                        sum += pi_k[i] * xa[(i, j)] * xb[(i, j)];
+                    }
+                    logs.push(s + sum.max(0.0).ln());
+                }
+                rate_logs.push(logs);
+            }
+            // Combine rate classes + component-specific invariant contribution into log L_{k,j}.
+            let mut out = Vec::with_capacity(m);
+            for (j, (col, _)) in self.data.columns.iter().enumerate() {
+                let inv_log = if pinv > 0.0 {
+                    let shared = col.iter().fold(u32::MAX, |acc, &mask| acc & mask);
+                    let p_inv: f64 = pi_k
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| shared & (1 << i) != 0)
+                        .map(|(_, &p)| p)
+                        .sum();
+                    if p_inv > 0.0 {
+                        (pinv * p_inv).ln()
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let mx = rate_logs.iter().fold(inv_log, |acc, v| acc.max(v[j]));
+                if !mx.is_finite() {
+                    out.push(f64::NEG_INFINITY);
+                    continue;
+                }
+                let mut sum = (inv_log - mx).exp();
+                for v in &rate_logs {
+                    sum += (v[j] - mx).exp();
+                }
+                out.push(mx + sum.ln());
+            }
+            out
+        };
+
+        let comp_ll: Vec<Vec<f64>> = if k_count > 1 && rayon::current_num_threads() > 1 {
+            (0..k_count).into_par_iter().map(eval_kernel).collect()
+        } else {
+            (0..k_count).map(eval_kernel).collect()
+        };
+
+        let mut weights: Vec<f64> = self.kernels.iter().map(|&(_, w)| w.max(1e-6)).collect();
+        let mut next_w = vec![0.0; k_count];
+        let total_sites: f64 = self.data.columns.iter().map(|(_, w)| *w as f64).sum();
+        for _ in 0..50 {
+            next_w.fill(0.0);
+            let log_w: Vec<f64> = weights.iter().map(|&w| w.ln()).collect();
+            for (j, (_, site_w)) in self.data.columns.iter().enumerate() {
+                let mut mx = f64::NEG_INFINITY;
+                for k in 0..k_count {
+                    let v = log_w[k] + comp_ll[k][j];
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                if !mx.is_finite() {
+                    continue;
+                }
+                let mut denom = 0.0;
+                for k in 0..k_count {
+                    denom += (log_w[k] + comp_ll[k][j] - mx).exp();
+                }
+                if denom > 0.0 {
+                    let scale_j = (*site_w as f64) / denom;
+                    for k in 0..k_count {
+                        next_w[k] += scale_j * (log_w[k] + comp_ll[k][j] - mx).exp();
+                    }
+                }
+            }
+            let mut sum = 0.0;
+            for w in &mut next_w {
+                *w = (*w / total_sites).max(1e-6);
+                sum += *w;
+            }
+            let mut max_diff = 0.0_f64;
+            for (old, new) in weights.iter_mut().zip(&next_w) {
+                let norm = *new / sum;
+                max_diff = max_diff.max((*old - norm).abs());
+                *old = norm;
+            }
+            if max_diff < 1e-7 {
+                break;
+            }
+        }
+        // Apply updated weights and recompute weighted equilibrium pi and invariant probabilities.
+        self.pi.fill(0.0);
+        for ((k, w_slot), &w) in self.kernels.iter_mut().zip(&weights) {
+            *w_slot = w;
+            for i in 0..n_states {
+                self.pi[i] += w * k.root[i] * k.root[i];
+            }
+        }
+        let pi_sum: f64 = self.pi.iter().sum();
+        for p in &mut self.pi {
+            *p /= pi_sum;
+        }
+        for (j, (col, _)) in self.data.columns.iter().enumerate() {
+            let shared = col.iter().fold(u32::MAX, |acc, &mask| acc & mask);
+            self.invariant[j] = self
+                .pi
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| shared & (1 << i) != 0)
+                .map(|(_, &p)| p)
+                .sum();
+        }
+    }
+
     fn update(&mut self, t: &Tree) {
+        if self.opt_weights && self.kernels.len() > 1 {
+            self.optimize_mixture_weights(t);
+        }
         for group in self.groups.clone() {
             let mut cand = self.rates.clone();
             let best = maximize(cand[group[0]], 0.01, 100., |v| {
@@ -3155,7 +3346,13 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
             writeln!(stats, "partition_rate.{}={:.6}", p.name, x.part_rate)?;
         }
         if let Some(mix) = x.mixture {
-            writeln!(stats, "mixture{suffix}={mix}")?;
+            if x.opt_weights {
+                writeln!(stats, "mixture{suffix}={mix}+W")?;
+                let ws: Vec<String> = x.kernels.iter().map(|&(_, w)| format!("{w:.5}")).collect();
+                writeln!(stats, "mixture_weights{suffix}=[{}]", ws.join(","))?;
+            } else {
+                writeln!(stats, "mixture{suffix}={mix}")?;
+            }
         }
         if aa {
             writeln!(stats, "frequencies{suffix}={:?}", x.pi)?;
@@ -4372,4 +4569,46 @@ fn auto_full_selects_extended_models_on_guide_tree() {
     assert!(dna_report.contains("criterion=AIC"));
     assert_eq!(dna_report.matches("candidate=").count(), 30);
     assert!(dna_report.contains("+R2") && dna_report.contains("+R3"));
+}
+
+#[test]
+fn c60_and_em_mixture_weights_improve_likelihood_monotonically() {
+    assert_eq!(canonical("LG+G4+W+C60").unwrap(), "LG+C60+W+G4");
+    assert_eq!(canonical("LGWAG+G4+W").unwrap(), "LGWAG+W+G4");
+    assert!(canonical("LG+W").is_err());
+    assert!(canonical("LG+C60+F").is_err());
+    assert_eq!(parameters("LG+C60"), 0);
+    assert_eq!(parameters("LG+C60+W+G4"), 60);
+    assert_eq!(parameters("LG+C20+W"), 19);
+    assert_eq!(parameters("LG+C10+W"), 9);
+    assert_eq!(parameters("LGWAG+W"), 1);
+
+    // Hydrophobic-dominated alignment where EM should heavily upweight hydrophobic profiles.
+    let a = Alignment::read(
+        ">a\nIIILVVVVLLLIIMMMVVLLIIIVVVLLLM\n\
+         >b\nIIILVVVVLLLIIMMMVVLLIIIVVVLLLI\n\
+         >c\nVVVLLLLLIIIVVMMMLLVVVVVLLLIIMV\n\
+         >d\nVVVLLLLLIIIVVMMMLLVVVVVLLLIIMI\n",
+        true,
+    )
+    .unwrap();
+    let data = a.patterns(0);
+    let mut t = data.start_states(20);
+    let c60 = Block::new("LG+C60+G4", data.clone());
+    assert_eq!(c60.categories(), 240);
+    assert!(c60.score(&t).is_finite());
+
+    let fixed = Block::new("LG+C10", data.clone());
+    sweep(&mut t, std::slice::from_ref(&fixed));
+    let ll_fixed = fixed.score(&t);
+
+    let mut opt = Block::new("LG+C10+W", data);
+    opt.optimize_mixture_weights(&t);
+    let ll_opt = opt.score(&t);
+    let w_sum: f64 = opt.kernels.iter().map(|&(_, w)| w).sum();
+    assert!((w_sum - 1.0).abs() < 1e-12);
+    assert!(
+        ll_opt > ll_fixed + 10.0,
+        "expected EM +W to substantially beat fixed C10 on hydrophobic alignment: fixed={ll_fixed} opt={ll_opt}"
+    );
 }

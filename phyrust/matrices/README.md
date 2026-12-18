@@ -12,6 +12,6 @@ The first 210 numeric values of each PAML/QMaker table are embedded in PhyRust. 
 
 ## Site-heterogeneous profile mixtures
 
-Each line of `c10.dat` and `c20.dat` contains a mixture weight followed by 20 amino-acid equilibrium frequencies in `ARNDCQEGHILKMFPSTWYV` order.
+Each line of `c10.dat`, `c20.dat`, and `c60.dat` contains a mixture weight followed by 20 amino-acid equilibrium frequencies in `ARNDCQEGHILKMFPSTWYV` order.
 
-- `c10.dat` (**+C10**) and `c20.dat` (**+C20**): Quang, Gascuel & Lartillot (2008), *Empirical profile mixture models for phylogenetic reconstruction*, Bioinformatics 24:2317–2327.
+- `c10.dat` (**+C10**), `c20.dat` (**+C20**), and `c60.dat` (**+C60**): Quang, Gascuel & Lartillot (2008), *Empirical profile mixture models for phylogenetic reconstruction*, Bioinformatics 24:2317–2327.

@@ -40,12 +40,13 @@ pub fn load_table(name: &str) -> Option<(Vec<f64>, Vec<f64>)> {
     Some((pi, r))
 }
 
-/// Load Quang et al. (2008) C10 or C20 empirical profile mixtures:
+/// Load Quang et al. (2008) C10, C20, or C60 empirical profile mixtures:
 /// returns `Vec<(weight, [f64; 20])>` normalized so weights and each profile sum to 1.
 pub fn load_profiles(name: &str) -> Option<Vec<(f64, Vec<f64>)>> {
     let text = match name {
         "C10" => include_str!("../../matrices/c10.dat"),
         "C20" => include_str!("../../matrices/c20.dat"),
+        "C60" => include_str!("../../matrices/c60.dat"),
         _ => return None,
     };
     let mut out = Vec::new();

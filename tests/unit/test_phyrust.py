@@ -531,3 +531,54 @@ def test_auto_full_model_selection_aa_and_nt(tmp_path):
     assert dna_stats['criterion'] == 'AIC'
     assert len(dna_stats['models']) == 30
     assert any('+R2' in r['model'] for r in dna_stats['models'])
+
+
+def test_c60_and_em_weights_verified_against_iqtree(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    aa_src = tmp_path / 'c60_test.fa'
+    aa_src.write_text(
+        '>a\nARNDCQEGHILKMFPSTWYVLLLLVVVVIIII\n'
+        '>b\nVRNDCQEGHILKMFPSTWYVLLLLVVVVIIIL\n'
+        '>c\nGYNDCQEGHILKMFPSTWYVLLLLVVVVIIIV\n'
+        '>d\nYYNDCQEGHILKMFPSTWYVLLLLVVVVIILM\n'
+    )
+    # 1. LG+C60 exact cross-check against IQ-TREE 2 LG+FMIX{C60pi1..60}.
+    subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', 'LG+C60', '--no-signals'], check=True)
+    outputs = engine.outputs(str(aa_src))
+    stats_c60 = engine.parse_stats(outputs)
+    assert stats_c60['mixture'] == 'C60'
+    pr_c60 = float(stats_c60['lnL'])
+
+    # 2. LG+C10+W must improve lnL over fixed LG+C10 and emit mixture_weights.
+    subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', 'LG+C10', '--no-signals'], check=True)
+    pr_c10_fixed = float(engine.parse_stats(outputs)['lnL'])
+    subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', 'LG+C10+W', '--no-signals'], check=True)
+    stats_w = engine.parse_stats(outputs)
+    pr_c10_w = float(stats_w['lnL'])
+    assert stats_w['mixture'] == 'C10+W'
+    assert 'mixture_weights' in stats_w
+    assert pr_c10_w > pr_c10_fixed + 1.0
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    if iqtree:
+        # Cross-check LG+C60 exact likelihood on fixed tree.
+        subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', 'LG+C60', '--no-signals'], check=True)
+        pr_c60 = float(engine.parse_stats(outputs)['lnL'])
+        dat_file = ROOT / 'phyrust' / 'matrices' / 'c60.dat'
+        weights = [line.split()[0] for line in dat_file.read_text(encoding='utf-8').splitlines() if line.strip()]
+        fmix = ','.join(f'C60pi{i+1}:1:{w}' for i, w in enumerate(weights))
+        prefix = str(tmp_path / 'iq_c60')
+        subprocess.run(
+            [iqtree, '-s', str(aa_src), '-m', f'LG+FMIX{{{fmix}}}',
+             '-te', outputs.tree, '-blfix', '-pre', prefix, '-redo', '-quiet'],
+            capture_output=True, text=True, check=True,
+        )
+        iq_txt = Path(prefix + '.iqtree').read_text(encoding='utf-8')
+        iq_c60 = next(float(line.split(':')[1].split()[0]) for line in iq_txt.splitlines()
+                      if line.startswith('Log-likelihood of the tree:'))
+        assert pr_c60 == pytest.approx(iq_c60, abs=2e-3), f'LG+C60: PhyRust={pr_c60} vs IQ-TREE={iq_c60}'
