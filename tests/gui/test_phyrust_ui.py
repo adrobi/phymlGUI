@@ -213,3 +213,44 @@ def test_auto_full_ui_roundtrip_and_guide_tree_tab_title(window):
     tab_text = rp.tabText(rp.indexOf(rp.models))
     assert 'PhyRust' in tab_text and 'BIC' in tab_text and 'ModelFinder' in tab_text
     assert rp.models.rowCount() == 2
+
+
+def test_diagnostics_linked_to_tree_viewer(window):
+    from io import StringIO
+    from Bio import Phylo
+    from phyml_core.runner import FileResult
+
+    tv = window.tree_view
+    tree = Phylo.read(StringIO('((A:0.1,B:0.1):0.05,(C:0.2,D:0.2):0.05);'), 'newick')
+    tv.load_tree_object(tree, 'diag_test')
+
+    # 1. sCF vs sCF_L metric switch updates conflict overlay colors.
+    rows = [dict(edge=2, length='0.05', sCF=75.0, sDF1=15.0, sDF2=10.0,
+                 sCF_L=30.0, sDF1_L=55.0, sDF2_L=15.0,
+                 used=1, sampled=1, decisive=10, A='A', B='B', C='C', D='D')]
+    tv.set_conflicts(rows)
+    assert not tv.signal_metric_combo.isHidden()
+    assert not tv.conflicts  # sCF=75% -> no conflict under parsimony sCF
+    tv.signal_metric_combo.setCurrentIndex(1)  # switch to sCF_L (30% vs 55% -> red conflict!)
+    assert len(tv.conflicts) == 1 and '#d44840' in tv.conflicts.values()
+
+    # 2. Composition test highlights failed taxa in bold red.
+    tv.set_composition([
+        dict(taxon='A', sites=100, chi2=1.0, df=3, p_value=0.80, status='passed'),
+        dict(taxon='D', sites=100, chi2=19.2, df=3, p_value=0.0002, status='failed'),
+    ])
+    assert tv.biased_taxa == {'D'}
+    assert not tv.comp_toggle.isHidden()
+
+    # 3. Clicking a candidate root edge in ML Rooting tab reroots the tree viewer.
+    fake = FileResult(
+        file='demo.fa', status='ok', tree='',
+        stats={'roots': [
+            dict(edge=0, lnL=-120.5, deltaL=0.0, root_prob=0.81, position=0.4,
+                 left_taxa='A', right_taxa='B,C,D'),
+        ]},
+    )
+    window.result_tabs.show_stats(fake)
+    window.result_tabs._emit_root_selected(0, 0)
+    assert tv._root_clade_targets == ('A',)
+    assert '0.810' in tv._root_note

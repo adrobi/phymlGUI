@@ -172,12 +172,28 @@ class TreeViewerWidget(QWidget):
         for w in (self.btn_home, self.btn_zoom, self.btn_pan, self.btn_save):
             tools.addWidget(w)
         self.conflicts = {}
+        self._signal_rows = []
+        self.biased_taxa = set()
+        self._root_clade_targets = None
+        self._root_note = ''
         self.signal_toggle = QCheckBox(_t('signal_tab'))
         self.signal_toggle.setChecked(True)
         self.signal_toggle.setToolTip(_t('conflict_legend'))
         self.signal_toggle.hide()
         self.signal_toggle.toggled.connect(lambda _: self._rerender())
         tools.addWidget(self.signal_toggle)
+        self.signal_metric_combo = QComboBox()
+        self.signal_metric_combo.addItem('sCF', 'scf')
+        self.signal_metric_combo.addItem('sCF_L', 'scfl')
+        self.signal_metric_combo.hide()
+        self.signal_metric_combo.currentIndexChanged.connect(self._rebuild_conflicts)
+        tools.addWidget(self.signal_metric_combo)
+        self.comp_toggle = QCheckBox(_t('comp_tab'))
+        self.comp_toggle.setChecked(True)
+        self.comp_toggle.setToolTip(_t('comp_legend'))
+        self.comp_toggle.hide()
+        self.comp_toggle.toggled.connect(lambda _: self._rerender())
+        tools.addWidget(self.comp_toggle)
         tools.addStretch(1)
         self.edit_style = QToolButton()
         self.edit_style.setText(_t('style'))
@@ -359,16 +375,29 @@ class TreeViewerWidget(QWidget):
         self._rerender()
 
     def set_conflicts(self, rows):
+        self._signal_rows = list(rows or [])
+        has_scfl = any('sCF_L' in r for r in self._signal_rows)
+        self.signal_metric_combo.blockSignals(True)
+        if not has_scfl:
+            self.signal_metric_combo.setCurrentIndex(0)
+        self.signal_metric_combo.setVisible(has_scfl)
+        self.signal_metric_combo.blockSignals(False)
+        self._rebuild_conflicts()
+
+    def _rebuild_conflicts(self):
         from urllib.parse import unquote
         self.conflicts.clear()
         if self.tree is None:
+            self.signal_toggle.hide()
             return
+        use_scfl = self.signal_metric_combo.currentData() == 'scfl'
+        keys = ('sCF_L', 'sDF1_L', 'sDF2_L') if use_scfl else ('sCF', 'sDF1', 'sDF2')
         names = taxa(self.tree)
         anchor = min(names)
-        for row in rows:
+        for row in self._signal_rows:
             try:
                 groups = [{unquote(x) for x in row[key].split(',')} for key in 'ABCD']
-                cf, d1, d2 = (float(row[k]) for k in ('sCF', 'sDF1', 'sDF2'))
+                cf, d1, d2 = (float(row[k]) for k in keys)
             except (TypeError, ValueError, KeyError, AttributeError):
                 continue
             if set.union(*groups) != names or sum(map(len, groups)) != len(names):
@@ -382,9 +411,62 @@ class TreeViewerWidget(QWidget):
         self.signal_toggle.setVisible(bool(self.conflicts))
         self._rerender()
 
+    def set_composition(self, rows):
+        self.biased_taxa = {
+            str(r['taxon']) for r in (rows or [])
+            if str(r.get('status', '')).lower() == 'failed' and r.get('taxon')
+        }
+        self.comp_toggle.setVisible(bool(self.biased_taxa))
+        self._rerender()
+
+    def reroot_on_candidate(self, row):
+        if self.tree is None or not isinstance(row, dict):
+            return False
+        names = taxa(self.tree)
+
+        def parse_side(text):
+            raw = str(text or '').strip()
+            truncated = '(+' in raw
+            if truncated:
+                raw = raw.split('(+', 1)[0].strip()
+            items = [x.strip() for x in raw.split(',') if x.strip() in names]
+            return items, truncated
+
+        left, left_trunc = parse_side(row.get('left_taxa', ''))
+        right, right_trunc = parse_side(row.get('right_taxa', ''))
+        targets = None
+        if left and not left_trunc and len(left) < len(names):
+            targets = left
+        elif right and not right_trunc and len(right) < len(names):
+            targets = right
+        elif left and len(left) < len(names):
+            targets = left
+        elif right and len(right) < len(names):
+            targets = right
+        if not targets:
+            return False
+        self._root_clade_targets = tuple(targets)
+        prob = row.get('root_prob')
+        edge = row.get('edge', '')
+        self._root_note = _t('root_overlay_note').format(
+            edge, f'{float(prob):.3f}' if prob not in (None, '') else 'n/a'
+        )
+        self.outgroup_combo.blockSignals(True)
+        self.outgroup_combo.setCurrentIndex(0)
+        self.outgroup = None
+        self.outgroup_combo.blockSignals(False)
+        self._rerender()
+        return True
+
     def clear_tree(self):
         self.conflicts.clear()
+        self._signal_rows = []
+        self.biased_taxa.clear()
+        self._root_clade_targets = None
+        self._root_note = ''
         self.signal_toggle.hide()
+        self.signal_metric_combo.hide()
+        self.comp_toggle.hide()
         self.tree = self._coords = None
         self.tree_title = self.tree_path = ''
         self.plot_style['title'] = ''
@@ -403,6 +485,8 @@ class TreeViewerWidget(QWidget):
     def _outgroup_changed(self):
         data = self.outgroup_combo.currentData()
         self.outgroup = data if data else None
+        self._root_clade_targets = None
+        self._root_note = ''
         self._rerender()
 
     # ---------- data loading ----------
@@ -546,7 +630,8 @@ class TreeViewerWidget(QWidget):
 
     def _prep_tree(self):
         t = self.tree
-        if self.outgroup:
+        targets = self._root_clade_targets or ((self.outgroup,) if self.outgroup else None)
+        if targets:
             try:
                 t = copy.deepcopy(self.tree)
                 names = taxa(t)
@@ -555,7 +640,10 @@ class TreeViewerWidget(QWidget):
                 for cl in t.get_nonterminals():
                     if cl is not t.root and (cl.confidence is not None or cl.name):
                         labels[canonical_split(cl, names, anchor)] = (cl.confidence, cl.name)
-                t.root_with_outgroup(self.outgroup)
+                if len(targets) == 1:
+                    t.root_with_outgroup(targets[0])
+                else:
+                    t.root_with_outgroup(*targets)
                 for cl in t.get_nonterminals():
                     cl.confidence, cl.name = labels.get(canonical_split(cl, names, anchor), (None, None))
             except Exception:
@@ -772,17 +860,21 @@ class TreeViewerWidget(QWidget):
 
         # ---- leaf labels ----
         leaf_anchors = []
+        highlight_comp = self.comp_toggle.isChecked() and bool(self.biased_taxa)
         for cl in display_leaves:
             x, a = coords[id(cl)]
+            biased = highlight_comp and (cl.name in self.biased_taxa)
+            leaf_color = '#d44840' if biased else text
+            leaf_weight = 'bold' if biased else 'normal'
             if circ:
                 lx, ly = (x + max_x * 0.025) * math.cos(a), (x + max_x * 0.025) * math.sin(a)
                 ha = 'left' if math.cos(a) >= 0 else 'right'
-                self.ax.text(lx, ly, cl.name or '', fontsize=self.font_size.value(), rotation=self.rotation.value(), fontstyle='italic' if self.plot_style['italic'] else 'normal', color=text,
+                self.ax.text(lx, ly, cl.name or '', fontsize=self.font_size.value(), rotation=self.rotation.value(), fontstyle='italic' if self.plot_style['italic'] else 'normal', fontweight=leaf_weight, color=leaf_color,
                              ha=ha, va='center', zorder=4)
             else:
                 lx = x + max_x * 0.012
-                self.ax.text(lx, a, cl.name or '', fontsize=self.font_size.value(), rotation=self.rotation.value(), fontstyle='italic' if self.plot_style['italic'] else 'normal',
-                             color=text, va='center', zorder=4)
+                self.ax.text(lx, a, cl.name or '', fontsize=self.font_size.value(), rotation=self.rotation.value(), fontstyle='italic' if self.plot_style['italic'] else 'normal', fontweight=leaf_weight,
+                             color=leaf_color, va='center', zorder=4)
                 leaf_anchors.append((lx, a))
 
         # ---- support labels at branch midpoints, nudged apart ----
@@ -815,8 +907,15 @@ class TreeViewerWidget(QWidget):
             self.ax.set_xlim(-max_x * 0.02, max_x + pad_x)
             self.ax.set_ylim(y_min - 1.2, y_max + 0.9)
         title = self.plot_style['title'] or self.tree_title
+        notes = []
+        if self._root_note:
+            notes.append(self._root_note)
         if overlay:
-            title += '\n' + _t('conflict_legend')
+            notes.append(_t('conflict_legend'))
+        if highlight_comp:
+            notes.append(_t('comp_legend'))
+        if notes:
+            title += '\n' + ' · '.join(notes)
         self.ax.set_title(title, fontsize=10, pad=10, color=text)
         self.figure.tight_layout()
         self.canvas.draw_idle()

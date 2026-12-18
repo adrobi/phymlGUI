@@ -22,6 +22,7 @@ class ResultsPanel(QTabWidget):
     """The Log / Statistics / Summary / Queue tabs under the tree viewer."""
 
     retry_clicked = Signal()   # "retry the failed files" in the queue tab
+    root_selected = Signal(dict)   # clicked candidate root edge in ML Rooting tab
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -88,6 +89,17 @@ class ResultsPanel(QTabWidget):
             'tests_hint', ('rank', 'lnL', 'deltaL', 'p_KH', 'p_SH', 'c_ELW'))
         self.roots_tab, self.roots = self._make_diag_tab(
             'roots_hint', ('edge', 'lnL', 'deltaL', 'root_prob', 'position', 'left_taxa', 'right_taxa'))
+        self.roots.cellClicked.connect(self._emit_root_selected)
+        self.roots.cellDoubleClicked.connect(self._emit_root_selected)
+
+    def _emit_root_selected(self, row, _col):
+        if not 0 <= row < self.roots.rowCount():
+            return
+        payload = {}
+        for j, key in enumerate(self.roots.keys):
+            item = self.roots.item(row, j)
+            payload[key] = item.data(0) if item is not None else ''
+        self.root_selected.emit(payload)
 
     def _make_diag_tab(self, hint_key, keys):
         tab = QWidget(self)
