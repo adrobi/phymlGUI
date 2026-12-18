@@ -1,12 +1,45 @@
 use crate::{data::Patterns, tree::Tree};
 use nalgebra::{Matrix4, Vector4};
 use rayon::prelude::*;
+use std::sync::Arc;
 type Matrix = Matrix4<f64>;
 type Vector = Vector4<f64>;
 
 thread_local! {
     static DNA_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>, Vec<f64>)> =
         const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+pub(crate) struct FlatDna {
+    // Row-major by taxon: rows[taxon * n_sites + site] in 0..16
+    rows: Vec<u8>,
+    weights: Vec<f64>,
+    n_sites: usize,
+}
+
+impl FlatDna {
+    pub(crate) fn from_patterns(d: &Patterns) -> Self {
+        let n_sites = d.columns.len();
+        let mut rows = vec![0u8; d.n * n_sites];
+        let mut weights = Vec::with_capacity(n_sites);
+        for (j, (col, w)) in d.columns.iter().enumerate() {
+            weights.push(*w as f64);
+            for (t, &mask) in col.iter().enumerate() {
+                rows[t * n_sites + j] = (mask & 15) as u8;
+            }
+        }
+        Self {
+            rows,
+            weights,
+            n_sites,
+        }
+    }
+
+    #[inline]
+    fn row(&self, taxon: usize) -> &[u8] {
+        let start = taxon * self.n_sites;
+        &self.rows[start..start + self.n_sites]
+    }
 }
 
 #[derive(Clone)]
@@ -186,19 +219,19 @@ impl Model {
         }
         out
     }
-    fn optimize_mixture(&mut self, tree: &Tree, d: &Patterns) {
+    fn optimize_mixture(&mut self, tree: &Tree, flat: &FlatDna, n: usize) {
         if let Some(alpha) = self.alpha {
             self.alpha = Some(maximize(alpha, 0.1, 50., |v| {
                 let mut m = self.clone();
                 m.alpha = Some(v);
-                tree.score(d, &m, d.n)
+                tree.score_flat(flat, &m, n)
             }));
         }
         if let Some(p) = self.pinv {
             let score = |v| {
                 let mut m = self.clone();
                 m.pinv = Some(v);
-                tree.score(d, &m, d.n)
+                tree.score_flat(flat, &m, n)
             };
             let best = maximize(p.max(1e-6), 1e-6, 0.99, score);
             self.pinv = Some(if score(0.) >= score(best) { 0. } else { best });
@@ -213,7 +246,105 @@ struct Profile {
     values: Vec<Vector>,
     scale: Vec<f64>,
 }
-type Cache = std::collections::HashMap<(usize, usize), Profile>;
+type Cache = Vec<Option<Arc<Profile>>>;
+
+struct DnaAdj {
+    // For each node u: (neighbor, edge_idx, child_slot) where child_slot is the
+    // directed cache slot for (neighbor -> parent u), and child_slot ^ 1 is (u -> neighbor).
+    entries: Vec<[(usize, usize, usize); 3]>,
+    len: Vec<u8>,
+}
+
+impl DnaAdj {
+    fn build(tree: &Tree) -> Self {
+        let nodes = (2 * tree.n).saturating_sub(2).max(tree.n);
+        let mut entries = vec![[(0usize, 0usize, 0usize); 3]; nodes];
+        let mut len = vec![0u8; nodes];
+        for (i, e) in tree.edges.iter().enumerate() {
+            let [a, b] = e.ends;
+            let slot_a = 2 * i;
+            let slot_b = 2 * i + 1;
+            let la = len[a] as usize;
+            entries[a][la] = (b, i, slot_b);
+            len[a] += 1;
+            let lb = len[b] as usize;
+            entries[b][lb] = (a, i, slot_a);
+            len[b] += 1;
+        }
+        Self { entries, len }
+    }
+
+    #[inline]
+    fn neighbors(&self, u: usize) -> &[(usize, usize, usize)] {
+        &self.entries[u][..self.len[u] as usize]
+    }
+}
+
+#[inline]
+fn leaf_vec(mask: u32) -> Vector {
+    Vector::new(
+        f64::from(mask & 1 != 0),
+        f64::from(mask & 2 != 0),
+        f64::from(mask & 4 != 0),
+        f64::from(mask & 8 != 0),
+    )
+}
+
+#[inline]
+fn leaf_lut(mat: &Matrix) -> [Vector; 16] {
+    let c0 = mat.column(0).into_owned();
+    let c1 = mat.column(1).into_owned();
+    let c2 = mat.column(2).into_owned();
+    let c3 = mat.column(3).into_owned();
+    std::array::from_fn(|mask| {
+        let mut v = Vector::zeros();
+        if mask & 1 != 0 {
+            v += c0;
+        }
+        if mask & 2 != 0 {
+            v += c1;
+        }
+        if mask & 4 != 0 {
+            v += c2;
+        }
+        if mask & 8 != 0 {
+            v += c3;
+        }
+        v
+    })
+}
+
+fn dfs_edge_order(adj: &DnaAdj, n: usize, n_edges: usize) -> Vec<usize> {
+    if n < 3 {
+        return (0..n_edges).collect();
+    }
+    let mut order = Vec::with_capacity(n_edges);
+    fn walk(u: usize, parent: usize, n: usize, adj: &DnaAdj, order: &mut Vec<usize>) {
+        for &(v, e, _) in adj.neighbors(u) {
+            if v != parent {
+                order.push(e);
+                if v >= n {
+                    walk(v, u, n, adj, order);
+                }
+            }
+        }
+    }
+    walk(n, usize::MAX, n, adj, &mut order);
+    order
+}
+
+enum ClassEdgeTerms {
+    Inv {
+        probs: Vec<f64>,
+        scales: Vec<f64>,
+    },
+    Var {
+        rate: f64,
+        coeff: Vec<Vector>,
+        scales: Vec<f64>,
+    },
+}
+
 struct Class {
     cache: Option<Cache>,
     accelerated: bool,
@@ -293,60 +424,163 @@ impl Tree {
             })
             .collect()
     }
-    fn profile(
+    #[allow(clippy::too_many_arguments)]
+    fn profile_adj(
         &self,
         u: usize,
         parent: usize,
-        d: &Patterns,
+        slot: Option<usize>,
+        adj: &DnaAdj,
+        flat: &FlatDna,
         p: &[Matrix],
         cache: &mut Option<Cache>,
-    ) -> Profile {
-        if let Some(hit) = cache.as_ref().and_then(|c| c.get(&(u, parent))) {
-            return hit.clone();
+    ) -> Arc<Profile> {
+        if let Some(s) = slot {
+            if let Some(hit) = cache.as_ref().and_then(|c| c[s].as_ref()) {
+                return Arc::clone(hit);
+            }
         }
-        let mut scale = vec![0.; d.columns.len()];
+        let n_sites = flat.n_sites;
         if u < self.n {
-            let values = d
-                .columns
+            let values = flat
+                .row(u)
                 .iter()
-                .map(|(col, _)| Vector::from_fn(|i, _| f64::from(col[u] & (1 << i) != 0)))
+                .map(|&mask| leaf_vec(u32::from(mask)))
                 .collect();
-            return Profile { values, scale };
+            return Arc::new(Profile {
+                values,
+                scale: vec![0.; n_sites],
+            });
         }
-        let mut values = vec![Vector::repeat(1.); d.columns.len()];
-        for (v, i) in self.children(u, parent) {
-            let child = self.profile(v, u, d, p, cache);
-            for (j, (x, y)) in values.iter_mut().zip(child.values).enumerate() {
-                x.component_mul_assign(&(p[i] * y));
-                scale[j] += child.scale[j];
+        let mut kids = [(0usize, 0usize, 0usize); 3];
+        let mut count = 0usize;
+        for &(v, e, s) in adj.neighbors(u) {
+            if v != parent {
+                kids[count] = (v, e, s);
+                count += 1;
             }
         }
-        for (x, s) in values.iter_mut().zip(&mut scale) {
-            let norm = x.max();
-            if norm > 0. {
-                *s += norm.ln();
-                *x /= norm;
+        let result = if count == 2 {
+            let [(v1, e1, s1), (v2, e2, s2)] = [kids[0], kids[1]];
+            let mut values = Vec::with_capacity(n_sites);
+            let mut scale = Vec::with_capacity(n_sites);
+            if v1 < self.n && v2 < self.n {
+                let lut1 = leaf_lut(&p[e1]);
+                let lut2 = leaf_lut(&p[e2]);
+                let r1 = flat.row(v1);
+                let r2 = flat.row(v2);
+                for (&m1, &m2) in r1.iter().zip(r2) {
+                    let mut x = lut1[m1 as usize].component_mul(&lut2[m2 as usize]);
+                    let norm = x.max();
+                    if norm > 0. {
+                        scale.push(norm.ln());
+                        x /= norm;
+                    } else {
+                        scale.push(0.);
+                    }
+                    values.push(x);
+                }
+            } else if v1 < self.n || v2 < self.n {
+                let (vl, el, vi, ei, si) = if v1 < self.n {
+                    (v1, e1, v2, e2, s2)
+                } else {
+                    (v2, e2, v1, e1, s1)
+                };
+                let child = self.profile_adj(vi, u, Some(si), adj, flat, p, cache);
+                let lut = leaf_lut(&p[el]);
+                let mat = &p[ei];
+                let rl = flat.row(vl);
+                for (&ml, (y, &sc)) in rl.iter().zip(child.values.iter().zip(&child.scale)) {
+                    let mut x = lut[ml as usize].component_mul(&(mat * y));
+                    let norm = x.max();
+                    if norm > 0. {
+                        scale.push(sc + norm.ln());
+                        x /= norm;
+                    } else {
+                        scale.push(sc);
+                    }
+                    values.push(x);
+                }
+            } else {
+                let c1 = self.profile_adj(v1, u, Some(s1), adj, flat, p, cache);
+                let c2 = self.profile_adj(v2, u, Some(s2), adj, flat, p, cache);
+                let m1 = &p[e1];
+                let m2 = &p[e2];
+                for j in 0..n_sites {
+                    let mut x = (m1 * c1.values[j]).component_mul(&(m2 * c2.values[j]));
+                    let mut sc = c1.scale[j] + c2.scale[j];
+                    let norm = x.max();
+                    if norm > 0. {
+                        sc += norm.ln();
+                        x /= norm;
+                    }
+                    values.push(x);
+                    scale.push(sc);
+                }
             }
-        }
-        let result = Profile { values, scale };
-        if let Some(c) = cache {
-            c.insert((u, parent), result.clone());
+            Arc::new(Profile { values, scale })
+        } else {
+            let mut values = vec![Vector::repeat(1.); n_sites];
+            let mut scale = vec![0.; n_sites];
+            for &(v, e, s) in &kids[..count] {
+                if v < self.n {
+                    let lut = leaf_lut(&p[e]);
+                    let rv = flat.row(v);
+                    for (x, &mv) in values.iter_mut().zip(rv) {
+                        x.component_mul_assign(&lut[mv as usize]);
+                    }
+                } else {
+                    let child = self.profile_adj(v, u, Some(s), adj, flat, p, cache);
+                    let mat = &p[e];
+                    for (j, (x, y)) in values.iter_mut().zip(&child.values).enumerate() {
+                        x.component_mul_assign(&(mat * y));
+                        scale[j] += child.scale[j];
+                    }
+                }
+            }
+            for (x, s) in values.iter_mut().zip(&mut scale) {
+                let norm = x.max();
+                if norm > 0. {
+                    *s += norm.ln();
+                    *x /= norm;
+                }
+            }
+            Arc::new(Profile { values, scale })
+        };
+        if let Some(s) = slot {
+            if let Some(c) = cache {
+                c[s] = Some(Arc::clone(&result));
+            }
         }
         result
     }
     // A changed edge affects exactly those directed messages whose
     // dependency subtree contains it. Messages pointing back remain valid.
-    fn invalidate(&self, node: usize, parent: usize, cache: &mut Cache) {
-        for (next, _) in self.children(node, parent) {
-            if cache.remove(&(node, next)).is_some() {
-                self.invalidate(next, node, cache);
+    fn invalidate_adj(
+        node: usize,
+        parent: usize,
+        adj: &DnaAdj,
+        cache: &mut [Option<Arc<Profile>>],
+    ) {
+        for &(next, _, child_slot) in adj.neighbors(node) {
+            if next != parent {
+                let slot = child_slot ^ 1;
+                if cache[slot].take().is_some() {
+                    Self::invalidate_adj(next, node, adj, cache);
+                }
             }
         }
     }
+    #[cfg(test)]
     pub fn score(&self, d: &Patterns, m: &Model, root: usize) -> f64 {
+        let flat = FlatDna::from_patterns(d);
+        self.score_flat(&flat, m, root)
+    }
+    fn score_flat(&self, flat: &FlatDna, m: &Model, root: usize) -> f64 {
+        let adj = DnaAdj::build(self);
         let classes = self.matrices(m);
         let compute = |c: &Class| {
-            let x = self.profile(root, usize::MAX, d, &c.matrices, &mut None);
+            let x = self.profile_adj(root, usize::MAX, None, &adj, flat, &c.matrices, &mut None);
             x.values
                 .iter()
                 .enumerate()
@@ -354,56 +588,233 @@ impl Tree {
                 .collect::<Vec<_>>()
         };
         let per_class: Vec<Vec<f64>> =
-            if classes.len() > 1 && d.columns.len() >= 128 && rayon::current_num_threads() > 1 {
+            if classes.len() > 1 && flat.n_sites >= 128 && rayon::current_num_threads() > 1 {
                 classes.par_iter().map(compute).collect()
             } else {
                 classes.iter().map(compute).collect()
             };
         let mut total = 0.;
-        for (j, (_, w)) in d.columns.iter().enumerate() {
+        for (j, &w) in flat.weights.iter().enumerate() {
             let mut row = [f64::NEG_INFINITY; 5];
             for (k, vals) in per_class.iter().enumerate() {
                 row[k] = vals[j];
             }
-            total += *w as f64 * log_mix(&row);
+            total += w * log_mix(&row);
         }
         total
     }
-    fn optimize_edge(&mut self, d: &Patterns, m: &Model, p: &mut [Class], i: usize) -> f64 {
+    fn optimize_edge_adj(
+        &mut self,
+        flat: &FlatDna,
+        m: &Model,
+        p: &mut [Class],
+        i: usize,
+        adj: &DnaAdj,
+        parallel_classes: bool,
+    ) -> f64 {
         let [a, b] = self.edges[i].ends;
-        let n_sites = d.columns.len();
+        let slot_a = 2 * i;
+        let slot_b = 2 * i + 1;
+        let n_sites = flat.n_sites;
         let accelerated = p[0].accelerated && !cfg!(feature = "reference");
         let mut max_scale = vec![f64::NEG_INFINITY; n_sites];
         if accelerated {
-            let mut var_classes: Vec<(f64, Vec<Vector>, Vec<f64>)> = Vec::with_capacity(p.len());
-            let mut inv_probs = vec![0.; n_sites];
-            let mut inv_scales = vec![f64::NEG_INFINITY; n_sites];
-            for c in p.iter_mut() {
-                let left = self.profile(a, b, d, &c.matrices, &mut c.cache);
-                let right = self.profile(b, a, d, &c.matrices, &mut c.cache);
+            let rev_lut = leaf_lut(&m.right_ev);
+            let pi_lut: [Vector; 16] =
+                std::array::from_fn(|mask| m.pi.component_mul(&leaf_vec(mask as u32)));
+            let build_class = |c: &mut Class| -> ClassEdgeTerms {
                 if c.rate == 0. {
-                    for j in 0..n_sites {
-                        let prob = left.values[j].component_mul(&m.pi).dot(&right.values[j]);
-                        if prob > 0. {
-                            let s = left.scale[j] + right.scale[j] + c.log_weight;
-                            inv_probs[j] = prob;
-                            inv_scales[j] = s;
-                            max_scale[j] = max_scale[j].max(s);
+                    let mut probs = vec![0.; n_sites];
+                    let mut scales = vec![f64::NEG_INFINITY; n_sites];
+                    if a < self.n && b >= self.n {
+                        let right = self.profile_adj(
+                            b,
+                            a,
+                            Some(slot_b),
+                            adj,
+                            flat,
+                            &c.matrices,
+                            &mut c.cache,
+                        );
+                        let ra = flat.row(a);
+                        for j in 0..n_sites {
+                            let prob = pi_lut[ra[j] as usize].dot(&right.values[j]);
+                            if prob > 0. {
+                                probs[j] = prob;
+                                scales[j] = right.scale[j] + c.log_weight;
+                            }
+                        }
+                    } else if b < self.n && a >= self.n {
+                        let left = self.profile_adj(
+                            a,
+                            b,
+                            Some(slot_a),
+                            adj,
+                            flat,
+                            &c.matrices,
+                            &mut c.cache,
+                        );
+                        let rb = flat.row(b);
+                        for j in 0..n_sites {
+                            let prob = pi_lut[rb[j] as usize].dot(&left.values[j]);
+                            if prob > 0. {
+                                probs[j] = prob;
+                                scales[j] = left.scale[j] + c.log_weight;
+                            }
+                        }
+                    } else if a < self.n && b < self.n {
+                        let ra = flat.row(a);
+                        let rb = flat.row(b);
+                        for j in 0..n_sites {
+                            let prob = pi_lut[ra[j] as usize].dot(&leaf_vec(u32::from(rb[j])));
+                            if prob > 0. {
+                                probs[j] = prob;
+                                scales[j] = c.log_weight;
+                            }
+                        }
+                    } else {
+                        let left = self.profile_adj(
+                            a,
+                            b,
+                            Some(slot_a),
+                            adj,
+                            flat,
+                            &c.matrices,
+                            &mut c.cache,
+                        );
+                        let right = self.profile_adj(
+                            b,
+                            a,
+                            Some(slot_b),
+                            adj,
+                            flat,
+                            &c.matrices,
+                            &mut c.cache,
+                        );
+                        for j in 0..n_sites {
+                            let prob = left.values[j].component_mul(&m.pi).dot(&right.values[j]);
+                            if prob > 0. {
+                                probs[j] = prob;
+                                scales[j] = left.scale[j] + right.scale[j] + c.log_weight;
+                            }
                         }
                     }
+                    ClassEdgeTerms::Inv { probs, scales }
                 } else {
                     let mut coeff = Vec::with_capacity(n_sites);
                     let mut scales = Vec::with_capacity(n_sites);
-                    for j in 0..n_sites {
-                        let s = left.scale[j] + right.scale[j] + c.log_weight;
-                        max_scale[j] = max_scale[j].max(s);
-                        scales.push(s);
-                        coeff.push(
-                            (m.right_ev * left.values[j])
-                                .component_mul(&(m.right_ev * right.values[j])),
+                    if a < self.n && b >= self.n {
+                        let right = self.profile_adj(
+                            b,
+                            a,
+                            Some(slot_b),
+                            adj,
+                            flat,
+                            &c.matrices,
+                            &mut c.cache,
                         );
+                        let ra = flat.row(a);
+                        for j in 0..n_sites {
+                            scales.push(right.scale[j] + c.log_weight);
+                            coeff.push(
+                                rev_lut[ra[j] as usize]
+                                    .component_mul(&(m.right_ev * right.values[j])),
+                            );
+                        }
+                    } else if b < self.n && a >= self.n {
+                        let left = self.profile_adj(
+                            a,
+                            b,
+                            Some(slot_a),
+                            adj,
+                            flat,
+                            &c.matrices,
+                            &mut c.cache,
+                        );
+                        let rb = flat.row(b);
+                        for j in 0..n_sites {
+                            scales.push(left.scale[j] + c.log_weight);
+                            coeff.push(
+                                (m.right_ev * left.values[j])
+                                    .component_mul(&rev_lut[rb[j] as usize]),
+                            );
+                        }
+                    } else if a < self.n && b < self.n {
+                        let ra = flat.row(a);
+                        let rb = flat.row(b);
+                        for j in 0..n_sites {
+                            scales.push(c.log_weight);
+                            coeff.push(
+                                rev_lut[ra[j] as usize].component_mul(&rev_lut[rb[j] as usize]),
+                            );
+                        }
+                    } else {
+                        let left = self.profile_adj(
+                            a,
+                            b,
+                            Some(slot_a),
+                            adj,
+                            flat,
+                            &c.matrices,
+                            &mut c.cache,
+                        );
+                        let right = self.profile_adj(
+                            b,
+                            a,
+                            Some(slot_b),
+                            adj,
+                            flat,
+                            &c.matrices,
+                            &mut c.cache,
+                        );
+                        for j in 0..n_sites {
+                            scales.push(left.scale[j] + right.scale[j] + c.log_weight);
+                            coeff.push(
+                                (m.right_ev * left.values[j])
+                                    .component_mul(&(m.right_ev * right.values[j])),
+                            );
+                        }
                     }
-                    var_classes.push((c.rate, coeff, scales));
+                    ClassEdgeTerms::Var {
+                        rate: c.rate,
+                        coeff,
+                        scales,
+                    }
+                }
+            };
+            let built: Vec<ClassEdgeTerms> = if parallel_classes
+                && p.len() > 1
+                && n_sites >= 512
+                && rayon::current_num_threads() > 1
+            {
+                p.par_iter_mut().map(build_class).collect()
+            } else {
+                p.iter_mut().map(build_class).collect()
+            };
+            let mut var_classes: Vec<(f64, Vec<Vector>, Vec<f64>)> = Vec::with_capacity(p.len());
+            let mut inv_probs = vec![0.; n_sites];
+            let mut inv_scales = vec![f64::NEG_INFINITY; n_sites];
+            for item in built {
+                match item {
+                    ClassEdgeTerms::Inv { probs, scales } => {
+                        for j in 0..n_sites {
+                            if scales[j].is_finite() {
+                                inv_probs[j] = probs[j];
+                                inv_scales[j] = scales[j];
+                                max_scale[j] = max_scale[j].max(scales[j]);
+                            }
+                        }
+                    }
+                    ClassEdgeTerms::Var {
+                        rate,
+                        coeff,
+                        scales,
+                    } => {
+                        for (mx, &s) in max_scale.iter_mut().zip(&scales) {
+                            *mx = mx.max(s);
+                        }
+                        var_classes.push((rate, coeff, scales));
+                    }
                 }
             }
             for j in 0..n_sites {
@@ -430,8 +841,8 @@ impl Tree {
                     }
                     probs
                         .iter()
-                        .zip(&d.columns)
-                        .map(|(prob, (_, w))| *w as f64 * prob.ln())
+                        .zip(&flat.weights)
+                        .map(|(prob, &w)| w * prob.ln())
                         .sum::<f64>()
                 })
             };
@@ -462,53 +873,61 @@ impl Tree {
                         }
                     }
                     let mut out = [0.; 3];
-                    for (j, (_, w)) in d.columns.iter().enumerate() {
-                        let g = g_vec[j] / probs[j];
-                        let weight = *w as f64;
+                    for (j, &weight) in flat.weights.iter().enumerate() {
+                        let inv_p = 1.0 / probs[j];
+                        let g = g_vec[j] * inv_p;
                         out[0] += weight * probs[j].ln();
                         out[1] += weight * g;
-                        out[2] += weight * (h_vec[j] / probs[j] - g * g);
+                        out[2] += weight * (h_vec[j] * inv_p - g * g);
                     }
                     out.iter().all(|v| v.is_finite()).then_some(out)
                 })
             };
-            let length = newton_1d(self.edges[i].length, derivs)
-                .map(|(x, _)| x)
-                .unwrap_or_else(|start| maximize(start, 1e-7, 10., evaluate));
+            let (length, raw_score) = match newton_1d(self.edges[i].length, derivs) {
+                Ok(best) => best,
+                Err(start) => {
+                    let x = maximize(start, 1e-7, 10., evaluate);
+                    (x, evaluate(x))
+                }
+            };
             self.edges[i].length = length;
             for c in p {
                 if let Some(cache) = &mut c.cache {
-                    self.invalidate(a, b, cache);
-                    self.invalidate(b, a, cache);
+                    Self::invalidate_adj(a, b, adj, cache);
+                    Self::invalidate_adj(b, a, adj, cache);
                 }
                 c.matrices[i] = m.transition(length * c.rate);
             }
-            return evaluate(length)
+            return raw_score
                 + max_scale
                     .iter()
-                    .zip(&d.columns)
-                    .map(|(s, (_, w))| s * (*w as f64))
+                    .zip(&flat.weights)
+                    .map(|(s, &w)| s * w)
                     .sum::<f64>();
         }
         let mut terms: Vec<_> = p
             .iter_mut()
             .map(|c| {
-                let mut left = self.profile(a, b, d, &c.matrices, &mut c.cache);
-                let right = self.profile(b, a, d, &c.matrices, &mut c.cache);
-                for (j, x) in left.values.iter_mut().enumerate() {
+                let left_arc =
+                    self.profile_adj(a, b, Some(slot_a), adj, flat, &c.matrices, &mut c.cache);
+                let right =
+                    self.profile_adj(b, a, Some(slot_b), adj, flat, &c.matrices, &mut c.cache);
+                let mut left_vals = left_arc.values.clone();
+                let mut left_scale = left_arc.scale.clone();
+                for (j, x) in left_vals.iter_mut().enumerate() {
                     x.component_mul_assign(&m.pi);
-                    left.scale[j] += right.scale[j] + c.log_weight;
+                    left_scale[j] += right.scale[j] + c.log_weight;
                     // An impossible invariant pattern must not set the scaling reference.
                     if c.rate == 0. && x.dot(&right.values[j]) == 0. {
-                        left.scale[j] = f64::NEG_INFINITY
+                        left_scale[j] = f64::NEG_INFINITY
                     }
-                    max_scale[j] = max_scale[j].max(left.scale[j]);
+                    max_scale[j] = max_scale[j].max(left_scale[j]);
                 }
                 EdgeTerms {
                     rate: c.rate,
-                    left: left.values,
-                    right: right.values,
-                    weights: left.scale,
+                    left: left_vals,
+                    right: right.values.clone(),
+                    weights: left_scale,
                 }
             })
             .collect();
@@ -525,48 +944,53 @@ impl Tree {
             }
             probs
                 .iter()
-                .zip(&d.columns)
-                .map(|(prob, (_, w))| *w as f64 * prob.ln())
+                .zip(&flat.weights)
+                .map(|(prob, &w)| w * prob.ln())
                 .sum::<f64>()
         };
         let length = maximize(self.edges[i].length, 1e-7, 10., evaluate);
         self.edges[i].length = length;
         for c in p {
             if let Some(cache) = &mut c.cache {
-                self.invalidate(a, b, cache);
-                self.invalidate(b, a, cache);
+                Self::invalidate_adj(a, b, adj, cache);
+                Self::invalidate_adj(b, a, adj, cache);
             }
             c.matrices[i] = m.transition(length * c.rate);
         }
         evaluate(length)
             + max_scale
                 .iter()
-                .zip(&d.columns)
-                .map(|(s, (_, w))| s * (*w as f64))
+                .zip(&flat.weights)
+                .map(|(s, &w)| s * w)
                 .sum::<f64>()
     }
-    fn sweep(&mut self, d: &Patterns, m: &Model) {
-        self.sweep_mode(d, m, !cfg!(feature = "reference"))
+    fn sweep_flat(&mut self, flat: &FlatDna, m: &Model) {
+        self.sweep_mode_flat(flat, m, !cfg!(feature = "reference"))
     }
+    #[cfg(test)]
     pub(crate) fn sweep_mode(&mut self, d: &Patterns, m: &Model, accelerated: bool) {
+        let flat = FlatDna::from_patterns(d);
+        self.sweep_mode_flat(&flat, m, accelerated);
+    }
+    fn sweep_mode_flat(&mut self, flat: &FlatDna, m: &Model, accelerated: bool) {
+        let adj = DnaAdj::build(self);
+        let order = dfs_edge_order(&adj, self.n, self.edges.len());
         let mut p = self.matrices(m);
-        self.configure_cache(d, &mut p, accelerated);
-        for i in 0..self.edges.len() {
-            self.optimize_edge(d, m, &mut p, i);
+        self.configure_cache(flat.n_sites, &mut p, accelerated);
+        for i in order {
+            self.optimize_edge_adj(flat, m, &mut p, i, &adj, true);
         }
     }
-    fn configure_cache(&self, d: &Patterns, p: &mut [Class], accelerated: bool) {
+    fn configure_cache(&self, n_sites: usize, p: &mut [Class], accelerated: bool) {
         // Bound cached vectors for both local refits and full sweeps.
-        let bytes = d
-            .columns
-            .len()
+        let bytes = n_sites
             .saturating_mul(40)
             .saturating_mul(self.edges.len() * 2 * p.len());
         let limit = 256 * 1024 * 1024 / rayon::current_num_threads();
         for class in p {
             class.accelerated = accelerated;
             if accelerated && bytes < limit {
-                class.cache = Some(Cache::new());
+                class.cache = Some(vec![None; self.edges.len() * 2]);
             }
         }
     }
@@ -770,16 +1194,17 @@ pub(crate) fn joint_rates(
 }
 
 pub fn search(d: &Patterns, name: &str, count: usize, spr: bool) -> (Tree, Model, f64, Vec<f64>) {
+    let flat = FlatDna::from_patterns(d);
     let starts: Vec<(usize, Tree)> = d.start().starts(count).into_iter().enumerate().collect();
     let runs: Vec<(Tree, Model, f64)> = if starts.len() > 1 && rayon::current_num_threads() > 1 {
         starts
             .into_par_iter()
-            .map(|(i, start)| optimize(d, name, start, spr, 42 + i as u64))
+            .map(|(i, start)| optimize(d, &flat, name, start, spr, 42 + i as u64))
             .collect()
     } else {
         starts
             .into_iter()
-            .map(|(i, start)| optimize(d, name, start, spr, 42 + i as u64))
+            .map(|(i, start)| optimize(d, &flat, name, start, spr, 42 + i as u64))
             .collect()
     };
     let mut scores = Vec::with_capacity(runs.len());
@@ -800,14 +1225,14 @@ pub fn search(d: &Patterns, name: &str, count: usize, spr: bool) -> (Tree, Model
             .position(|&s| s.to_bits() == score.to_bits())
             .unwrap();
         for _ in 0..4 {
-            if !paired_step(&mut tree, &mut score, &model, d) {
+            if !paired_step(&mut tree, &mut score, &model, &flat) {
                 break;
             }
             // The local changes can shift optimal lengths outside the five subtrees.
             for _ in 0..4 {
                 let previous = score;
-                tree.sweep(d, &model);
-                score = tree.score(d, &model, d.n);
+                tree.sweep_flat(&flat, &model);
+                score = tree.score_flat(&flat, &model, d.n);
                 if score - previous < 1e-6 {
                     break;
                 }
@@ -821,29 +1246,38 @@ pub fn search(d: &Patterns, name: &str, count: usize, spr: bool) -> (Tree, Model
             .position(|&s| s.to_bits() == score.to_bits())
             .unwrap();
         for _ in 0..3 {
-            let base = tree.messages(d, &model);
-            let mut ranked = Vec::new();
-            for e in 0..tree.edges.len() {
-                for (i, (mut trial, _)) in tree.around(e).into_iter().enumerate() {
-                    let mut matrices = trial.trial_matrices(&tree, &base, e, &model);
-                    let value = trial.optimize_edge(d, &model, &mut matrices, e);
-                    ranked.push(crate::tree::Nni::new(e, i, trial.edges[e].length, value));
-                }
-            }
+            let base = tree.messages(&flat, &model);
+            let candidates: Vec<(usize, usize, Tree)> = (0..tree.edges.len())
+                .flat_map(|e| {
+                    tree.around(e)
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(i, (trial, _))| (e, i, trial))
+                })
+                .collect();
+            let ranked: Vec<_> = candidates
+                .into_par_iter()
+                .map(|(e, i, mut trial)| {
+                    let (mut matrices, adj) = trial.trial_matrices(&tree, &base, e, &model);
+                    let value =
+                        trial.optimize_edge_adj(&flat, &model, &mut matrices, e, &adj, false);
+                    crate::tree::Nni::new(e, i, trial.edges[e].length, value)
+                })
+                .collect();
             drop(base);
             let Some(next) = tree.batch_nni(
                 ranked,
                 32,
                 &mut score,
-                |trial, e| trial.refit_local(d, &model, e),
-                |trial| trial.score(d, &model, d.n),
+                |trial, e| trial.refit_local_flat(&flat, &model, e, true),
+                |trial| trial.score_flat(&flat, &model, d.n),
             ) else {
                 break;
             };
             tree = next;
             let mut trial = tree.clone();
-            trial.sweep(d, &model);
-            let value = trial.score(d, &model, d.n);
+            trial.sweep_flat(&flat, &model);
+            let value = trial.score_flat(&flat, &model, d.n);
             if value.is_finite() && value > score {
                 tree = trial;
                 score = value;
@@ -853,24 +1287,25 @@ pub fn search(d: &Patterns, name: &str, count: usize, spr: bool) -> (Tree, Model
             let accepted = tree.adaptive_spr(
                 &mut score,
                 |current, moves| {
-                    let base = current.messages(d, &model);
+                    let base = current.messages(&flat, &model);
                     moves
-                        .iter_mut()
+                        .par_iter_mut()
                         .map(|(trial, e)| {
-                            let mut matrices = trial.trial_matrices(current, &base, *e, &model);
-                            trial.optimize_edge(d, &model, &mut matrices, *e)
+                            let (mut matrices, adj) =
+                                trial.trial_matrices(current, &base, *e, &model);
+                            trial.optimize_edge_adj(&flat, &model, &mut matrices, *e, &adj, false)
                         })
                         .collect()
                 },
                 |trial, e| {
-                    trial.refit_local(d, &model, e);
+                    trial.refit_local_flat(&flat, &model, e, true);
                 },
-                |trial| trial.score(d, &model, d.n),
+                |trial| trial.score_flat(&flat, &model, d.n),
             );
             if accepted > 0 {
                 let mut trial = tree.clone();
-                trial.sweep(d, &model);
-                let value = trial.score(d, &model, d.n);
+                trial.sweep_flat(&flat, &model);
+                let value = trial.score_flat(&flat, &model, d.n);
                 if value.is_finite() && value > score {
                     tree = trial;
                     score = value;
@@ -881,15 +1316,22 @@ pub fn search(d: &Patterns, name: &str, count: usize, spr: bool) -> (Tree, Model
     }
     (tree, model, score, scores)
 }
-fn optimize(d: &Patterns, name: &str, mut tree: Tree, spr: bool, seed: u64) -> (Tree, Model, f64) {
+fn optimize(
+    d: &Patterns,
+    flat: &FlatDna,
+    name: &str,
+    mut tree: Tree,
+    spr: bool,
+    seed: u64,
+) -> (Tree, Model, f64) {
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let mut model = Model::new(name, d);
-    let mut score = tree.score(d, &model, d.n);
+    let mut score = tree.score_flat(flat, &model, d.n);
     let mut need_model_opt = true;
     for pass in 0..12 {
         let previous = score;
-        tree.sweep(d, &model);
+        tree.sweep_flat(flat, &model);
         if need_model_opt || pass <= 1 {
             for i in 0..model.dimensions {
                 let x = model.rates[model.rate_index(i)];
@@ -897,16 +1339,16 @@ fn optimize(d: &Patterns, name: &str, mut tree: Tree, spr: bool, seed: u64) -> (
                 let opt = maximize(x, 0.01, 100., |v| {
                     let mut trial = model.clone();
                     trial.set(i, v);
-                    tree.score(d, &trial, d.n)
+                    tree.score_flat(flat, &trial, d.n)
                 });
                 candidate.set(i, opt);
                 model = candidate;
             }
-            model.optimize_mixture(&tree, d);
+            model.optimize_mixture(&tree, flat, d.n);
             need_model_opt = false;
         }
-        score = tree.score(d, &model, d.n);
-        let moved = improve(&mut tree, &mut score, &model, d, None);
+        score = tree.score_flat(flat, &model, d.n);
+        let moved = improve(&mut tree, &mut score, &model, flat, None);
         let mut spr_moved = false;
         if spr && (!moved || pass == 11) {
             let mut radius = Radius::default();
@@ -921,16 +1363,16 @@ fn optimize(d: &Patterns, name: &str, mut tree: Tree, spr: bool, seed: u64) -> (
                     96
                 };
                 let moves = tree.spr_band(lo, hi, limit, &mut rng);
-                let better = improve(&mut tree, &mut score, &model, d, Some(moves));
+                let better = improve(&mut tree, &mut score, &model, flat, Some(moves));
                 spr_moved |= better;
                 if !radius.advance(better) {
                     // Cross a likelihood valley on a private copy. Never lose the incumbent.
                     use rand::seq::SliceRandom;
                     let choice = tree.neighbors().choose(&mut rng).cloned();
                     if let Some((mut trial, edge)) = choice {
-                        let mut local = trial.refit_local(d, &model, edge);
+                        let mut local = trial.refit_local_flat(flat, &model, edge, true);
                         for _ in 0..2 {
-                            if !improve(&mut trial, &mut local, &model, d, None) {
+                            if !improve(&mut trial, &mut local, &model, flat, None) {
                                 break;
                             }
                         }
@@ -954,20 +1396,20 @@ fn optimize(d: &Patterns, name: &str, mut tree: Tree, spr: bool, seed: u64) -> (
             break;
         }
     }
-    tree.sweep(d, &model);
-    score = tree.score(d, &model, d.n);
+    tree.sweep_flat(flat, &model);
+    score = tree.score_flat(flat, &model, d.n);
     if let (Some(a), Some(p)) = (model.alpha, model.pinv) {
         let mut trial = model.clone();
         let (mut t, x, y, value) = joint_rates(&tree, a, p, score, true, |t, x, y| {
             trial.alpha = Some(x);
             trial.pinv = Some(y);
-            t.score(d, &trial, d.n)
+            t.score_flat(flat, &trial, d.n)
         });
         if value > score {
             trial.alpha = Some(x);
             trial.pinv = Some(y);
-            t.sweep(d, &trial);
-            let final_score = t.score(d, &trial, d.n);
+            t.sweep_flat(flat, &trial);
+            let final_score = t.score_flat(flat, &trial, d.n);
             if final_score.is_finite() && final_score > score {
                 return (t, trial, final_score);
             }
@@ -995,53 +1437,84 @@ impl Radius {
 }
 
 impl Tree {
+    #[cfg(test)]
     pub(crate) fn refit_local(&mut self, d: &Patterns, m: &Model, edge: usize) -> f64 {
+        let flat = FlatDna::from_patterns(d);
+        self.refit_local_flat(&flat, m, edge, true)
+    }
+
+    fn refit_local_flat(
+        &mut self,
+        flat: &FlatDna,
+        m: &Model,
+        edge: usize,
+        parallel_classes: bool,
+    ) -> f64 {
+        let adj = DnaAdj::build(self);
         let [a, b] = self.edges[edge].ends;
-        let nearby: Vec<_> = self
-            .children(a, b)
-            .chain(self.children(b, a))
-            .map(|(_, i)| i)
-            .collect();
-        let mut matrices = self.matrices(m);
-        self.configure_cache(d, &mut matrices, !cfg!(feature = "reference"));
-        for i in nearby {
-            self.optimize_edge(d, m, &mut matrices, i);
+        let mut nearby = [0usize; 4];
+        let mut count = 0usize;
+        for &(v, i, _) in adj.neighbors(a) {
+            if v != b {
+                nearby[count] = i;
+                count += 1;
+            }
         }
-        self.optimize_edge(d, m, &mut matrices, edge)
+        for &(v, i, _) in adj.neighbors(b) {
+            if v != a {
+                nearby[count] = i;
+                count += 1;
+            }
+        }
+        let mut matrices = self.matrices(m);
+        self.configure_cache(flat.n_sites, &mut matrices, !cfg!(feature = "reference"));
+        for &i in &nearby[..count] {
+            self.optimize_edge_adj(flat, m, &mut matrices, i, &adj, parallel_classes);
+        }
+        self.optimize_edge_adj(flat, m, &mut matrices, edge, &adj, parallel_classes)
     }
 }
 
 impl Tree {
     // All directed profiles of the incumbent, immutable throughout a round.
-    fn messages(&self, d: &Patterns, m: &Model) -> Vec<Class> {
+    fn messages(&self, flat: &FlatDna, m: &Model) -> Vec<Class> {
+        let adj = DnaAdj::build(self);
         let mut p = self.matrices(m);
-        self.configure_cache(d, &mut p, !cfg!(feature = "reference"));
-        for c in &mut p {
+        self.configure_cache(flat.n_sites, &mut p, !cfg!(feature = "reference"));
+        let fill = |c: &mut Class| {
             if c.cache.is_none() {
-                continue;
+                return;
             }
-            for e in &self.edges {
+            for (ei, e) in self.edges.iter().enumerate() {
                 let [a, b] = e.ends;
-                for (u, v) in [(a, b), (b, a)] {
-                    if u >= self.n && !c.cache.as_ref().unwrap().contains_key(&(u, v)) {
-                        self.profile(u, v, d, &c.matrices, &mut c.cache);
+                for (u, v, slot) in [(a, b, 2 * ei), (b, a, 2 * ei + 1)] {
+                    if u >= self.n && c.cache.as_ref().unwrap()[slot].is_none() {
+                        self.profile_adj(u, v, Some(slot), &adj, flat, &c.matrices, &mut c.cache);
                     }
                 }
             }
+        };
+        if p.len() > 1 && flat.n_sites >= 128 && rayon::current_num_threads() > 1 {
+            p.par_iter_mut().for_each(fill);
+        } else {
+            p.iter_mut().for_each(fill);
         }
         p
     }
 
     // Mark the paths from changed endpoints back to the scoring edge.
     // Outside those paths the directed subtrees and their lengths are identical.
-    fn trial_matrices(&self, old: &Tree, base: &[Class], edge: usize, m: &Model) -> Vec<Class> {
+    fn trial_matrices(
+        &self,
+        old: &Tree,
+        base: &[Class],
+        edge: usize,
+        m: &Model,
+    ) -> (Vec<Class>, DnaAdj) {
+        let adj = DnaAdj::build(self);
         let mut dirty = vec![false; 2 * self.n - 2];
-        let mut adj = vec![Vec::new(); dirty.len()];
         let mut changed = vec![];
         for (i, (a, b)) in self.edges.iter().zip(&old.edges).enumerate() {
-            let [u, v] = a.ends;
-            adj[u].push(v);
-            adj[v].push(u);
             if a.ends != b.ends || a.length != b.length {
                 for x in a.ends.into_iter().chain(b.ends) {
                     dirty[x] = true;
@@ -1049,8 +1522,8 @@ impl Tree {
                 changed.push(i);
             }
         }
-        fn mark(u: usize, parent: usize, adj: &[Vec<usize>], dirty: &mut [bool]) {
-            for &v in &adj[u] {
+        fn mark(u: usize, parent: usize, adj: &DnaAdj, dirty: &mut [bool]) {
+            for &(v, _, _) in adj.neighbors(u) {
                 if v != parent {
                     mark(v, u, adj, dirty);
                     dirty[u] |= dirty[v];
@@ -1062,7 +1535,8 @@ impl Tree {
         dirty[b] = true;
         mark(a, b, &adj, &mut dirty);
         mark(b, a, &adj, &mut dirty);
-        base.iter()
+        let classes = base
+            .iter()
             .map(|c| {
                 let mut matrices = c.matrices.clone();
                 for &i in &changed {
@@ -1071,14 +1545,17 @@ impl Tree {
                     }
                 }
                 let cache = c.cache.as_ref().map(|source| {
-                    let mut local = Cache::new();
+                    let mut local = vec![None; self.edges.len() * 2];
                     for u in self.n..dirty.len() {
                         if dirty[u] {
                             continue;
                         }
-                        for &v in &adj[u] {
+                        for &(v, _, child_slot) in adj.neighbors(u) {
                             if dirty[v] {
-                                local.insert((u, v), source[&(u, v)].clone());
+                                let slot = child_slot ^ 1;
+                                if let Some(prof) = &source[slot] {
+                                    local[slot] = Some(Arc::clone(prof));
+                                }
                             }
                         }
                     }
@@ -1092,19 +1569,20 @@ impl Tree {
                     log_weight: c.log_weight,
                 }
             })
-            .collect()
+            .collect();
+        (classes, adj)
     }
 }
 
-fn paired_step(tree: &mut Tree, score: &mut f64, m: &Model, d: &Patterns) -> bool {
-    let base = tree.messages(d, m);
+fn paired_step(tree: &mut Tree, score: &mut f64, m: &Model, flat: &FlatDna) -> bool {
+    let base = tree.messages(flat, m);
     let mut ranked: Vec<_> = tree
         .paired()
         .into_par_iter()
         .map(|(mut t, i, j, boundary)| {
-            let mut p = t.trial_matrices(tree, &base, i, m);
-            t.optimize_edge(d, m, &mut p, i);
-            let s = t.optimize_edge(d, m, &mut p, j);
+            let (mut p, adj) = t.trial_matrices(tree, &base, i, m);
+            t.optimize_edge_adj(flat, m, &mut p, i, &adj, false);
+            let s = t.optimize_edge_adj(flat, m, &mut p, j, &adj, false);
             (t, i, j, boundary, s)
         })
         .collect();
@@ -1120,43 +1598,43 @@ fn paired_step(tree: &mut Tree, score: &mut f64, m: &Model, d: &Patterns) -> boo
     let trials = ranked
         .into_par_iter()
         .map(|(mut t, i, j, boundary, mut s)| {
-            let mut p = t.trial_matrices(tree, &base, i, m);
+            let (mut p, adj) = t.trial_matrices(tree, &base, i, m);
             for _ in 0..2 {
                 for e in boundary.into_iter().chain([i, j]) {
-                    s = t.optimize_edge(d, m, &mut p, e);
+                    s = t.optimize_edge_adj(flat, m, &mut p, e, &adj, false);
                 }
             }
             (t, j, s)
         })
         .collect();
-    choose(tree, score, m, d, trials)
+    choose(tree, score, m, flat, trials)
 }
 
 fn improve(
     tree: &mut Tree,
     score: &mut f64,
     m: &Model,
-    d: &Patterns,
+    flat: &FlatDna,
     moves: Option<Vec<(Tree, usize)>>,
 ) -> bool {
     let moves = moves.unwrap_or_else(|| tree.neighbors());
-    let base = tree.messages(d, m);
+    let base = tree.messages(flat, m);
     let ranked: Vec<_> = moves
         .into_par_iter()
         .map(|(mut t, edge)| {
-            let mut p = t.trial_matrices(tree, &base, edge, m);
-            let s = t.optimize_edge(d, m, &mut p, edge);
+            let (mut p, adj) = t.trial_matrices(tree, &base, edge, m);
+            let s = t.optimize_edge_adj(flat, m, &mut p, edge, &adj, false);
             (t, edge, s)
         })
         .collect();
-    choose(tree, score, m, d, ranked)
+    choose(tree, score, m, flat, ranked)
 }
 
 fn choose(
     tree: &mut Tree,
     score: &mut f64,
     m: &Model,
-    d: &Patterns,
+    flat: &FlatDna,
     mut ranked: Vec<(Tree, usize, f64)>,
 ) -> bool {
     ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
@@ -1171,7 +1649,7 @@ fn choose(
     let refined: Vec<_> = ranked
         .into_par_iter()
         .map(|(mut t, e, _)| {
-            let s = t.refit_local(d, m, e);
+            let s = t.refit_local_flat(flat, m, e, false);
             (t, s)
         })
         .collect();
@@ -1191,16 +1669,17 @@ fn shared_messages_match_recomputation_for_all_moves() {
     use crate::data::Alignment;
     use rand::SeedableRng;
     let d=Alignment::parse(">a\nTTGTACGTA\n>b\nTAGTAAATA\n>c\nCAGCCTGTA\n>d\nGGCCTTAAC\n>e\nNTCGAACGG\n>f\nACCTGGACT\n>g\nAACCTTAGT").unwrap().patterns(0);
+    let flat = FlatDna::from_patterns(&d);
     let t = d.start();
     let mut moves = t.neighbors();
     moves.extend(t.spr_band(2, 5, 50, &mut rand::rngs::StdRng::seed_from_u64(7)));
     moves.extend(t.paired().into_iter().map(|(x, i, _, _)| (x, i)));
     for name in ["JC69", "TN93+I+G4"] {
         let m = Model::new(name, &d);
-        let base = t.messages(&d, &m);
+        let base = t.messages(&flat, &m);
         for (mut trial, i) in moves.clone() {
-            let mut p = trial.trial_matrices(&t, &base, i, &m);
-            let s = trial.optimize_edge(&d, &m, &mut p, i);
+            let (mut p, adj) = trial.trial_matrices(&t, &base, i, &m);
+            let s = trial.optimize_edge_adj(&flat, &m, &mut p, i, &adj, false);
             assert!((s - trial.score(&d, &m, d.n)).abs() < 1e-8);
         }
     }
