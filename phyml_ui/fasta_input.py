@@ -51,6 +51,8 @@ class FastaInput(QWidget):
         try:
             dialog = AlignmentDialog(self.path_edit.text(), self.window().params.cb_datatype.currentData(), self)
             dialog.exec()
+            if dialog.trimmed_path:
+                self.path_chosen.emit(dialog.trimmed_path)
         except (OSError, ValueError, alignment.AlignmentError) as error:
             QMessageBox.warning(self, _t('preview'), str(error))
 

@@ -254,3 +254,22 @@ def test_diagnostics_linked_to_tree_viewer(window):
     window.result_tabs._emit_root_selected(0, 0)
     assert tv._root_clade_targets == ('A',)
     assert '0.810' in tv._root_note
+
+
+def test_alignment_dialog_trimming_controls(window, tmp_path, qtbot):
+    from phyml_ui.alignment_view import AlignmentDialog
+
+    fa = tmp_path / 'align.fa'
+    fa.write_text('>a\nAA-T\n>b\nAA-T\n>c\nCC-G\n>d\nCC-G\n', encoding='utf-8')
+    dlg = AlignmentDialog(str(fa), 'nt', window)
+    qtbot.addWidget(dlg)
+    assert dlg.trim_save_btn.isEnabled()
+    assert '3/4' in dlg.trim_summary_label.text()
+    dlg.trim_preview.setChecked(True)
+    assert dlg.grid.keep_mask == [True, True, False, True]
+    dlg.trim_mode.setCurrentIndex(1)  # smart-gap
+    assert dlg.trim_gap.isEnabled()
+    assert dlg.grid.keep_mask == [True, True, False, True]
+    dlg.trim_mode.setCurrentIndex(2)  # strict
+    assert not dlg.trim_gap.isEnabled()
+    assert dlg.grid.keep_mask == [True, True, False, True]

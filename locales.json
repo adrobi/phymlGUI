@@ -327,7 +327,14 @@
         "sum_col_root_prob": "Root prob",
         "sum_col_position": "Position",
         "sum_col_left_taxa": "Left clade",
-        "sum_col_right_taxa": "Right clade"
+        "sum_col_right_taxa": "Right clade",
+        "trim_title": "Trimming:",
+        "trim_mode_gappy": "Max gaps",
+        "trim_mode_smart": "Smart-gap (ClipKIT-style)",
+        "trim_mode_strict": "No gaps",
+        "trim_highlight": "Highlight removed",
+        "trim_stats": "Kept {}/{} sites · gaps {:.1f}% → {:.1f}%",
+        "trim_save_use": "Save trimmed & use"
     },
     "ru": {
         "tree_result": "Результат PhyML: {}",
@@ -657,6 +664,13 @@
         "sum_col_root_prob": "Вер. корня",
         "sum_col_position": "Позиция",
         "sum_col_left_taxa": "Левая клада",
-        "sum_col_right_taxa": "Правая клада"
+        "sum_col_right_taxa": "Правая клада",
+        "trim_title": "Обрезка:",
+        "trim_mode_gappy": "Порог пробелов",
+        "trim_mode_smart": "Умная (ClipKIT-стиль)",
+        "trim_mode_strict": "Без пробелов",
+        "trim_highlight": "Показать удаляемые",
+        "trim_stats": "Сохранено {}/{} сайтов · пробелы {:.1f}% → {:.1f}%",
+        "trim_save_use": "Сохранить и выбрать"
     }
 }
