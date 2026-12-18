@@ -273,3 +273,46 @@ def test_alignment_dialog_trimming_controls(window, tmp_path, qtbot):
     dlg.trim_mode.setCurrentIndex(2)  # strict
     assert not dlg.trim_gap.isEnabled()
     assert dlg.grid.keep_mask == [True, True, False, True]
+
+
+def test_partition_merge_and_gcf_gui_controls(window, tmp_path):
+    from phyml_core.engines import ENGINES
+    from phyml_core.runner import FileResult
+
+    window.params.set_engine(ENGINES['phyrust'])
+    window.params.set_params(dict(
+        datatype='nt', model='PARTITIONED', phyrust_merge=True, phyrust_gcf=True,
+    ))
+    assert not window.params.pr_merge.isHidden()
+    assert not window.params.pr_gcf.isHidden()
+    p = window.params.params()
+    assert p['phyrust_merge'] is True
+    assert p['phyrust_gcf'] is True
+
+    # TreeViewer switches sCF <-> sCF_L <-> gCF cleanly and ResultsPanel reveals gCF columns.
+    nwk = tmp_path / 'gcf.nwk'
+    nwk.write_text('((A:0.1,B:0.1):0.2,(C:0.1,D:0.1):0.2);\n', encoding='utf-8')
+    tv = window.tree_view
+    tv.load_tree(str(nwk))
+    row = dict(
+        edge=1, length=0.2, sCF=75.0, sDF1=15.0, sDF2=10.0,
+        sCF_L=68.0, sDF1_L=20.0, sDF2_L=12.0,
+        gCF=25.0, gDF1=55.0, gDF2=20.0, gDFP=0.0, gN=4,
+        used=10, sampled=10, decisive=10, A='A', B='B', C='C', D='D',
+    )
+    tv.set_conflicts([row])
+    assert not tv.signal_metric_combo.isHidden()
+    assert tv.signal_metric_combo.count() == 3
+    gcf_idx = tv.signal_metric_combo.findData('gcf')
+    assert gcf_idx >= 0
+    tv.signal_metric_combo.setCurrentIndex(gcf_idx)
+    assert '#d44840' in tv.conflicts.values()
+
+    fake = FileResult(
+        file='demo.fa', status='ok', tree=str(nwk),
+        stats={'signals': [row], 'pmsf': 'true', 'merged_partitions': '2', 'gcf_loci': '4'},
+    )
+    window.result_tabs.show_stats(fake)
+    sig = window.result_tabs.signals
+    assert not sig.isColumnHidden(sig.keys.index('gCF'))
+    assert not sig.isColumnHidden(sig.keys.index('gN'))

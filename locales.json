@@ -334,7 +334,17 @@
         "trim_mode_strict": "No gaps",
         "trim_highlight": "Highlight removed",
         "trim_stats": "Kept {}/{} sites · gaps {:.1f}% → {:.1f}%",
-        "trim_save_use": "Save trimmed & use"
+        "trim_save_use": "Save trimmed & use",
+        "phyrust_merge": "Merge partitions by BIC (PartitionFinder)",
+        "phyrust_gcf": "Compute gene concordance factors (gCF)",
+        "phyrust_pmsf": "PMSF approximation",
+        "phyrust_merged_parts": "Merged partitions",
+        "phyrust_gcf_loci": "gCF loci trees",
+        "sum_col_gCF": "gCF (%)",
+        "sum_col_gDF1": "gDF1 (%)",
+        "sum_col_gDF2": "gDF2 (%)",
+        "sum_col_gDFP": "gDFP (%)",
+        "sum_col_gN": "gN"
     },
     "ru": {
         "tree_result": "Результат PhyML: {}",
@@ -671,6 +681,16 @@
         "trim_mode_strict": "Без пробелов",
         "trim_highlight": "Показать удаляемые",
         "trim_stats": "Сохранено {}/{} сайтов · пробелы {:.1f}% → {:.1f}%",
-        "trim_save_use": "Сохранить и выбрать"
+        "trim_save_use": "Сохранить и выбрать",
+        "phyrust_merge": "Объединять разделы по BIC (PartitionFinder)",
+        "phyrust_gcf": "Считать генную конкордантность (gCF)",
+        "phyrust_pmsf": "Аппроксимация PMSF",
+        "phyrust_merged_parts": "Разделов после слияния",
+        "phyrust_gcf_loci": "Деревьев локусов (gCF)",
+        "sum_col_gCF": "gCF (%)",
+        "sum_col_gDF1": "gDF1 (%)",
+        "sum_col_gDF2": "gDF2 (%)",
+        "sum_col_gDFP": "gDFP (%)",
+        "sum_col_gN": "gN"
     }
 }

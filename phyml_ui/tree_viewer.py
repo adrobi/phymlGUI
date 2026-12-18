@@ -377,10 +377,18 @@ class TreeViewerWidget(QWidget):
     def set_conflicts(self, rows):
         self._signal_rows = list(rows or [])
         has_scfl = any('sCF_L' in r for r in self._signal_rows)
+        has_gcf = any('gCF' in r for r in self._signal_rows)
+        prev = self.signal_metric_combo.currentData()
         self.signal_metric_combo.blockSignals(True)
-        if not has_scfl:
-            self.signal_metric_combo.setCurrentIndex(0)
-        self.signal_metric_combo.setVisible(has_scfl)
+        self.signal_metric_combo.clear()
+        self.signal_metric_combo.addItem('sCF', 'scf')
+        if has_scfl:
+            self.signal_metric_combo.addItem('sCF_L', 'scfl')
+        if has_gcf:
+            self.signal_metric_combo.addItem('gCF', 'gcf')
+        idx = self.signal_metric_combo.findData(prev)
+        self.signal_metric_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.signal_metric_combo.setVisible(self.signal_metric_combo.count() > 1)
         self.signal_metric_combo.blockSignals(False)
         self._rebuild_conflicts()
 
@@ -390,8 +398,13 @@ class TreeViewerWidget(QWidget):
         if self.tree is None:
             self.signal_toggle.hide()
             return
-        use_scfl = self.signal_metric_combo.currentData() == 'scfl'
-        keys = ('sCF_L', 'sDF1_L', 'sDF2_L') if use_scfl else ('sCF', 'sDF1', 'sDF2')
+        metric = self.signal_metric_combo.currentData()
+        if metric == 'scfl':
+            keys = ('sCF_L', 'sDF1_L', 'sDF2_L')
+        elif metric == 'gcf':
+            keys = ('gCF', 'gDF1', 'gDF2')
+        else:
+            keys = ('sCF', 'sDF1', 'sDF2')
         names = taxa(self.tree)
         anchor = min(names)
         for row in self._signal_rows:

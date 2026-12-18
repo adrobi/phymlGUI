@@ -80,6 +80,7 @@ class ResultsPanel(QTabWidget):
         layout.addWidget(description)
         self.signals = AnalysisTable(('edge', 'length', 'sCF', 'sDF1', 'sDF2',
                                       'sCF_L', 'sDF1_L', 'sDF2_L',
+                                      'gCF', 'gDF1', 'gDF2', 'gDFP', 'gN',
                                       'used', 'sampled', 'decisive', 'A', 'B', 'C', 'D'))
         layout.addWidget(self.signals)
 
@@ -160,6 +161,9 @@ class ResultsPanel(QTabWidget):
         has_scfl = any('sCF_L' in r for r in signals)
         for key in ('sCF_L', 'sDF1_L', 'sDF2_L'):
             self.signals.setColumnHidden(self.signals.keys.index(key), not has_scfl)
+        has_gcf = any('gCF' in r for r in signals)
+        for key in ('gCF', 'gDF1', 'gDF2', 'gDFP', 'gN'):
+            self.signals.setColumnHidden(self.signals.keys.index(key), not has_gcf)
         self._sync_tab(self.composition_tab, self.composition,
                        last.stats.get('composition', []) if last else [], 'comp_tab')
         self._sync_tab(self.tests_tab, self.topology_tests,
@@ -190,6 +194,12 @@ class ResultsPanel(QTabWidget):
                                ('phyrust_medoid', 'medoid_rank')])
             if last.stats.get('mixture'):
                 fields.append(('phyrust_mixture', 'mixture'))
+            if last.stats.get('pmsf') == 'true':
+                fields.append(('phyrust_pmsf', 'pmsf'))
+            if last.stats.get('merged_partitions'):
+                fields.append(('phyrust_merged_parts', 'merged_partitions'))
+            if last.stats.get('gcf_loci'):
+                fields.append(('phyrust_gcf_loci', 'gcf_loci'))
             if last.stats.get('pinv'):
                 fields.append(('stats_field_pinv', 'pinv'))
             if last.stats.get('freerate'):

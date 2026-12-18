@@ -115,6 +115,14 @@ class ParamsPanel(QWidget):
         self.pr_proportional.toggled.connect(self._field_changed)
         pr_form.addRow(self.pr_proportional)
         self.pr_proportional.hide()
+        self.pr_merge = QCheckBox(_t('phyrust_merge'))
+        self.pr_merge.toggled.connect(self._field_changed)
+        pr_form.addRow(self.pr_merge)
+        self.pr_merge.hide()
+        self.pr_gcf = QCheckBox(_t('phyrust_gcf'))
+        self.pr_gcf.toggled.connect(self._field_changed)
+        pr_form.addRow(self.pr_gcf)
+        self.pr_gcf.hide()
         self.pr_scfl = QCheckBox(_t('phyrust_scfl'))
         self.pr_scfl.toggled.connect(self._field_changed)
         pr_form.addRow(self.pr_scfl)
@@ -215,6 +223,8 @@ class ParamsPanel(QWidget):
             if p['model'] == 'PARTITIONED':
                 p['phyrust_partitions'] = self.pr_file.text().strip()
                 p['phyrust_proportional'] = self.pr_proportional.isChecked()
+                p['phyrust_merge'] = self.pr_merge.isChecked()
+                p['phyrust_gcf'] = self.pr_gcf.isChecked()
             p.update(phyrust_search=self.pr_search.currentData(),
                      phyrust_starts=self.pr_starts.currentData(),
                      phyrust_scfl=self.pr_scfl.isChecked())
@@ -240,6 +250,10 @@ class ParamsPanel(QWidget):
                 self.pr_file.setText(params.get('phyrust_partitions', ''))
             if 'phyrust_proportional' in params:
                 self.pr_proportional.setChecked(bool(params['phyrust_proportional']))
+            if 'phyrust_merge' in params:
+                self.pr_merge.setChecked(bool(params['phyrust_merge']))
+            if 'phyrust_gcf' in params:
+                self.pr_gcf.setChecked(bool(params['phyrust_gcf']))
             if 'phyrust_scfl' in params:
                 self.pr_scfl.setChecked(bool(params['phyrust_scfl']))
             for key, combo in [('phyrust_starts', self.pr_starts), ('phyrust_search', self.pr_search)]:
@@ -266,6 +280,8 @@ class ParamsPanel(QWidget):
         is_part = self.cb_model.currentData() == 'PARTITIONED'
         self.pr_row.setVisible(is_part)
         self.pr_proportional.setVisible(is_part)
+        self.pr_merge.setVisible(is_part)
+        self.pr_gcf.setVisible(is_part)
 
     def _guided_available(self):
         model = self.cb_model.currentData()
