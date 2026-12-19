@@ -826,3 +826,70 @@ def test_asr_verified_against_iqtree(tmp_path):
                 iq_name = iq_sigs[sig]
                 for site in range(1, n_sites + 1):
                     assert pr_st[(pr_name, site)] == pytest.approx(iq_st[(iq_name, site)], abs=1e-4)
+
+
+def test_ml_frequencies_fo_dna_and_protein(tmp_path):
+    """+FO optimizes equilibrium frequencies by ML and matches IQ-TREE 2."""
+    import re
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+    assert 'GTR+FO+G4' in engine.models('nt')
+    assert 'LG+FO+G4' in engine.models('aa')
+    assert 'LGWAG+FO' not in engine.models('aa')
+    assert 'JC69+FO' not in engine.models('nt')
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+
+    dna = tmp_path / 'dna_fo.fa'
+    dna.write_text(
+        '>t1\n' + 'ACGTACGTAAAACCCCGGGGTTTTACGTACGT' * 4 + '\n'
+        '>t2\n' + 'ACGTACGTAAGACCCCGGAGTTTTACGTACGA' * 4 + '\n'
+        '>t3\n' + 'ACATACGTAAAACCCCGAAGTTTCACGTACGT' * 4 + '\n'
+        '>t4\n' + 'TGCAACGTGGGGCCCCTTAATTTTGCATACGT' * 4 + '\n'
+        '>t5\n' + 'TGCAACGTGGGGCCCTTTAATTTCGCATACGA' * 4 + '\n',
+        encoding='utf-8',
+    )
+    ll_emp = None
+    ll_fo = None
+    for model in ('GTR+G4', 'GTR+FO+G4'):
+        params = dict(datatype='nt', model=model, support_method='0', mpi_np='2')
+        assert not engine.validate(params, paths)
+        subprocess.run(engine.command(exe, str(dna), params), check=True)
+        stats = engine.parse_stats(engine.outputs(str(dna)))
+        assert stats['model'] == model
+        if model == 'GTR+G4':
+            ll_emp = float(stats['lnL'])
+        else:
+            ll_fo = float(stats['lnL'])
+    assert ll_fo >= ll_emp - 1e-4
+
+    aa = tmp_path / 'aa_fo.fa'
+    aa.write_text(
+        '>a\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ\n'
+        '>b\nMKTAYIAKQRQISFVKSQFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ\n'
+        '>c\nMKTAYVAKQRQISFVKSQFSRQLEERLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRK\n'
+        '>d\nMRTAYVAKQRQISFVKSQFSRQLEERLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFDVVHSLAKWKRK\n'
+        '>e\nMRTAYVAKQRQITFVKSHFSRQLEDRLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFDVVHSLAQWKRK\n',
+        encoding='utf-8',
+    )
+    subprocess.run(engine.command(exe, str(aa), dict(datatype='aa', model='LG+F+G4', support_method='0', mpi_np='2')), check=True)
+    ll_aa_f = float(engine.parse_stats(engine.outputs(str(aa)))['lnL'])
+    subprocess.run(engine.command(exe, str(aa), dict(datatype='aa', model='LG+FO+G4', support_method='0', mpi_np='2')), check=True)
+    ll_aa_fo = float(engine.parse_stats(engine.outputs(str(aa)))['lnL'])
+    assert ll_aa_fo >= ll_aa_f - 1e-4
+    if iqtree:
+        pre = str(tmp_path / 'iq_aa_fo')
+        subprocess.run(
+            [iqtree, '-s', str(aa), '-m', 'LG+FO+G4', '-te', engine.outputs(str(aa)).tree,
+             '-pre', pre, '-redo', '-quiet'],
+            capture_output=True, text=True, check=True,
+        )
+        txt = Path(pre + '.iqtree').read_text(encoding='utf-8')
+        m = re.search(r'Log-likelihood of the tree:\s*([-\d.]+)', txt)
+        assert m is not None
+        iq_ll = float(m.group(1))
+        assert ll_aa_fo >= iq_ll - 5e-2
+        assert abs(ll_aa_fo - iq_ll) < 0.2

@@ -24,7 +24,8 @@ class PhyRust(Engine):
                 'AUTO-BIC', 'AUTO-AIC', 'AUTO-AICc', 'PARTITIONED']
         if datatype == 'aa':
             standard = [base + freq + suffix for base in _AA_BASES
-                        for freq in ('', '+F') for suffix in _RATE_SUFFIXES]
+                        for freq in (('', '+F') if base == 'LGWAG' else ('', '+F', '+FO'))
+                        for suffix in _RATE_SUFFIXES]
             mixtures = [base + mix + opt_w + suffix + pmsf for base in _AA_BASES if base != 'LGWAG'
                         for mix in ('+C10', '+C20', '+C60')
                         for opt_w in ('', '+W') for suffix in _RATE_SUFFIXES
@@ -32,7 +33,9 @@ class PhyRust(Engine):
             return standard + mixtures + auto
         if datatype != 'nt':
             return []
-        standard = [base + suffix for base in _NT_BASES for suffix in _RATE_SUFFIXES]
+        standard = [base + freq + suffix for base in _NT_BASES
+                    for freq in (('', '+FO') if base in ('F81', 'HKY85', 'TN93', 'GTR') else ('',))
+                    for suffix in _RATE_SUFFIXES]
         unrest = ['UNREST' + suffix for suffix in _UNREST_SUFFIXES]
         return standard + unrest + auto
 

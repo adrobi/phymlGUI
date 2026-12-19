@@ -25,7 +25,8 @@ impl Criteria {
                 "GTR" => 8,
                 _ => unreachable!(),
             }
-            + name.matches('+').count();
+            + usize::from(name.contains("+I"))
+            + usize::from(name.contains("+G4"));
         Self::from_count(k, sites, lnl)
     }
     pub fn from_count(k: usize, sites: usize, lnl: f64) -> Self {

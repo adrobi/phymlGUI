@@ -100,7 +100,7 @@ fn parse_model(value: &str) -> Result<String, String> {
     if matches!(base, "JC69" | "K80" | "HKY85" | "GTR" | "F81" | "TN93") {
         Ok(canon)
     } else {
-        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, AUTO-FULL(-BIC/-AIC/-AICc), PARTITIONED, DNA (JC69, K80, HKY85, F81, TN93, GTR, UNREST), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam) with optional +C10/+C20/+C60, +W, +PMSF, +F, +I, +G4 or +R2/+R3/+R4".into())
+        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, AUTO-FULL(-BIC/-AIC/-AICc), PARTITIONED, DNA (JC69, K80, HKY85, F81, TN93, GTR, UNREST), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam) with optional +C10/+C20/+C60, +W, +PMSF, +F/+FO, +I, +G4 or +R2/+R3/+R4".into())
     }
 }
 

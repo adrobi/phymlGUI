@@ -1,7 +1,7 @@
 // Shared branch lengths, separate reversible generators. Sites are one-based in files.
 use crate::{
     data::{Alignment, Patterns},
-    ml::maximize,
+    ml::{maximize, maximize_local},
     selection::Criteria,
     tree::{Nni, Supports, Tree},
     Args,
@@ -121,6 +121,7 @@ pub fn canonical(name: &str) -> Result<String, String> {
     for raw_mod in fields {
         let modifier = match raw_mod.to_ascii_uppercase().as_str() {
             "F" => "F",
+            "FO" => "FO",
             "I" => "I",
             "G4" => "G4",
             "R2" => "R2",
@@ -152,14 +153,22 @@ pub fn canonical(name: &str) -> Result<String, String> {
     if r_mod.is_some() && seen.contains("G4") {
         return Err(format!("cannot combine +G4 and +R in {name}"));
     }
+    if seen.contains("F") && seen.contains("FO") {
+        return Err(format!("cannot combine +F and +FO in {name}"));
+    }
+    if base == "LGWAG" && seen.contains("FO") {
+        return Err(format!("cannot combine LGWAG with +FO in {name}"));
+    }
     if c_mod.is_some() {
         if !matrices::is_protein_base(&base) || base == "LGWAG" {
             return Err(format!(
                 "profile mixture +C10/+C20/+C60 requires a single protein matrix in {name}"
             ));
         }
-        if seen.contains("F") {
-            return Err(format!("cannot combine +C10/+C20/+C60 with +F in {name}"));
+        if seen.contains("F") || seen.contains("FO") {
+            return Err(format!(
+                "cannot combine +C10/+C20/+C60 with +F/+FO in {name}"
+            ));
         }
     }
     if seen.contains("W") && c_mod.is_none() && base != "LGWAG" {
@@ -172,7 +181,7 @@ pub fn canonical(name: &str) -> Result<String, String> {
             "PMSF approximation +PMSF requires +C10/+C20/+C60 in {name}"
         ));
     }
-    let mut model = if DNA.contains(&base.as_str()) && seen.remove("F") {
+    let mut model = if DNA.contains(&base.as_str()) && (seen.remove("F") || seen.contains("FO")) {
         match base.as_str() {
             "JC69" => "F81",
             "K80" => "HKY85",
@@ -183,7 +192,7 @@ pub fn canonical(name: &str) -> Result<String, String> {
         base
     };
     for modifier in [
-        "C10", "C20", "C60", "W", "F", "I", "G4", "R2", "R3", "R4", "PMSF",
+        "C10", "C20", "C60", "W", "F", "FO", "I", "G4", "R2", "R3", "R4", "PMSF",
     ] {
         if seen.contains(modifier) {
             model.push('+');
@@ -232,7 +241,12 @@ fn parameters(model: &str) -> usize {
     } else {
         0
     };
-    n + 19 * usize::from(model.contains("+F"))
+    let aa_freq = if protein(model) && model.split('+').skip(1).any(|m| m == "F" || m == "FO") {
+        19
+    } else {
+        0
+    };
+    n + aa_freq
         + usize::from(model.contains("+I"))
         + usize::from(model.contains("+G4"))
         + fr
@@ -478,6 +492,7 @@ struct Block {
     kernels: Vec<(Kernel, f64)>,
     mixture: Option<&'static str>,
     opt_weights: bool,
+    opt_freqs: bool,
     pi: Vec<f64>,
     rates: Vec<f64>,
     groups: Vec<Vec<usize>>,
@@ -538,6 +553,7 @@ impl Block {
             lg.kernels = vec![(k_lg, 0.5), (k_wag, 0.5)];
             lg.mixture = Some("LG:0.5,WAG:0.5");
             lg.opt_weights = model.contains("+W");
+            lg.opt_freqs = false;
             return lg;
         }
         let (mut pi, rates) = if let Some((pi, r)) = matrices::load_table(name) {
@@ -625,6 +641,7 @@ impl Block {
             kernels,
             mixture,
             opt_weights: model.contains("+W"),
+            opt_freqs: model.split('+').skip(1).any(|m| m == "FO"),
             data,
             tips,
             pi,
@@ -1847,70 +1864,150 @@ impl Block {
         }
     }
 
+    fn rebuild_single_kernel(&mut self) {
+        self.kernels[0].0 = Kernel::new(&self.pi, &self.rates);
+        for (j, (col, _)) in self.data.columns.iter().enumerate() {
+            let shared = col.iter().fold(u32::MAX, |acc, &mask| acc & mask);
+            self.invariant[j] = self
+                .pi
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| shared & (1 << i) != 0)
+                .map(|(_, &p)| p)
+                .sum();
+        }
+    }
+
+    fn set_freq_state(&mut self, k: usize, val: f64) {
+        let clamped = val.clamp(1e-4, 0.999);
+        let old_other = (1.0 - self.pi[k]).max(1e-9);
+        let ratio = (1.0 - clamped) / old_other;
+        for (i, p) in self.pi.iter_mut().enumerate() {
+            if i == k {
+                *p = clamped;
+            } else {
+                *p = (*p * ratio).max(1e-4);
+            }
+        }
+        let sum: f64 = self.pi.iter().sum();
+        for p in &mut self.pi {
+            *p /= sum;
+        }
+        self.rebuild_single_kernel();
+    }
+
     fn update(&mut self, t: &Tree) {
         if self.opt_weights && self.kernels.len() > 1 {
             self.optimize_mixture_weights(t);
         }
-        for group in self.groups.clone() {
-            let mut cand = self.rates.clone();
-            let best = maximize(cand[group[0]], 0.01, 100., |v| {
-                let mut r = self.rates.clone();
-                for &i in &group {
-                    r[i] = v;
+        let max_cycles = if self.groups.len() == 5 || self.opt_freqs {
+            2
+        } else {
+            1
+        };
+        let mut cur = if max_cycles > 1 {
+            self.score(t)
+        } else {
+            f64::NEG_INFINITY
+        };
+        for _ in 0..max_cycles {
+            let before = cur;
+            for group in self.groups.clone() {
+                let mut cand = self.rates.clone();
+                let best = maximize_local(cand[group[0]], 0.01, 100., 2e-4, 16, |v| {
+                    let mut r = self.rates.clone();
+                    for &i in &group {
+                        r[i] = v;
+                    }
+                    self.kernels[0].0 = Kernel::new(&self.pi, &r);
+                    self.score(t)
+                });
+                for i in group {
+                    cand[i] = best;
                 }
-                self.kernels[0].0 = Kernel::new(&self.pi, &r);
-                self.score(t)
-            });
-            for i in group {
-                cand[i] = best;
+                self.kernels[0].0 = Kernel::new(&self.pi, &cand);
+                self.rates = cand;
             }
-            self.kernels[0].0 = Kernel::new(&self.pi, &cand);
-            self.rates = cand;
-        }
-        if let Some(a) = self.alpha {
-            let best = maximize(a, 0.1, 50., |v| {
-                self.alpha = Some(v);
-                self.score(t)
-            });
-            self.alpha = Some(best);
-        }
-        if let Some(mut cats) = self.freerate.clone() {
-            let k = cats.len();
-            // Coordinate ascent over relative category rates and weights with renormalization.
-            for idx in 0..k {
-                let base_r = cats[idx].0.max(1e-3);
-                let best_r = maximize(base_r, 1e-3, 50.0, |v| {
-                    let mut trial = cats.clone();
-                    trial[idx].0 = v;
-                    normalize_freerate(&mut trial);
-                    self.freerate = Some(trial);
+            if self.groups.len() == 5 {
+                // Jointly rescale the 5 free GTR rates relative to GT=1.0.
+                let base_rates = self.rates.clone();
+                let best_s = maximize_local(1.0, 0.02, 50.0, 2e-4, 16, |s| {
+                    let mut r = base_rates.clone();
+                    for x in &mut r[..5] {
+                        *x = (*x * s).clamp(1e-3, 100.0);
+                    }
+                    self.kernels[0].0 = Kernel::new(&self.pi, &r);
                     self.score(t)
                 });
-                cats[idx].0 = best_r;
-                normalize_freerate(&mut cats);
+                for x in &mut self.rates[..5] {
+                    *x = (*x * best_s).clamp(1e-3, 100.0);
+                }
+                self.kernels[0].0 = Kernel::new(&self.pi, &self.rates);
             }
-            for idx in 0..k {
-                let base_w = cats[idx].1.max(1e-3);
-                let best_w = maximize(base_w, 1e-3, 0.99, |v| {
-                    let mut trial = cats.clone();
-                    trial[idx].1 = v;
-                    normalize_freerate(&mut trial);
-                    self.freerate = Some(trial);
+            if self.opt_freqs && self.kernels.len() == 1 {
+                let n_states = self.pi.len();
+                for k in 0..n_states {
+                    let x = self.pi[k];
+                    let mut trial = self.clone();
+                    let opt = maximize_local(x, 1e-4, 0.98, 2e-4, 16, |v| {
+                        trial.pi.clone_from(&self.pi);
+                        trial.set_freq_state(k, v);
+                        trial.score(t)
+                    });
+                    self.set_freq_state(k, opt);
+                }
+            }
+            if let Some(a) = self.alpha {
+                let best = maximize_local(a, 0.1, 50., 2e-4, 16, |v| {
+                    self.alpha = Some(v);
                     self.score(t)
                 });
-                cats[idx].1 = best_w;
-                normalize_freerate(&mut cats);
+                self.alpha = Some(best);
             }
-            cats.sort_by(|a, b| a.0.total_cmp(&b.0));
-            self.freerate = Some(cats);
-        }
-        if let Some(p) = self.pinv {
-            let mut score = |v| {
-                self.pinv = Some(v);
-                self.score(t)
-            };
-            let best = maximize(p.max(1e-6), 1e-6, 0.99, &mut score);
-            self.pinv = Some(if score(0.) >= score(best) { 0. } else { best });
+            if let Some(mut cats) = self.freerate.clone() {
+                let k = cats.len();
+                // Coordinate ascent over relative category rates and weights with renormalization.
+                for idx in 0..k {
+                    let base_r = cats[idx].0.max(1e-3);
+                    let best_r = maximize_local(base_r, 1e-3, 50.0, 2e-4, 16, |v| {
+                        let mut trial = cats.clone();
+                        trial[idx].0 = v;
+                        normalize_freerate(&mut trial);
+                        self.freerate = Some(trial);
+                        self.score(t)
+                    });
+                    cats[idx].0 = best_r;
+                    normalize_freerate(&mut cats);
+                }
+                for idx in 0..k {
+                    let base_w = cats[idx].1.max(1e-3);
+                    let best_w = maximize_local(base_w, 1e-3, 0.99, 2e-4, 16, |v| {
+                        let mut trial = cats.clone();
+                        trial[idx].1 = v;
+                        normalize_freerate(&mut trial);
+                        self.freerate = Some(trial);
+                        self.score(t)
+                    });
+                    cats[idx].1 = best_w;
+                    normalize_freerate(&mut cats);
+                }
+                cats.sort_by(|a, b| a.0.total_cmp(&b.0));
+                self.freerate = Some(cats);
+            }
+            if let Some(p) = self.pinv {
+                let mut score = |v| {
+                    self.pinv = Some(v);
+                    self.score(t)
+                };
+                let best = maximize_local(p.max(1e-6), 1e-6, 0.99, 2e-4, 16, &mut score);
+                self.pinv = Some(if score(0.) >= score(best) { 0. } else { best });
+            }
+            if max_cycles > 1 {
+                cur = self.score(t);
+                if cur - before < 5e-3 {
+                    break;
+                }
+            }
         }
     }
 }
@@ -3858,7 +3955,7 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
                 writeln!(stats, "mixture{suffix}={mix}")?;
             }
         }
-        if aa {
+        if aa || x.opt_freqs {
             writeln!(stats, "frequencies{suffix}={:?}", x.pi)?;
         }
 
@@ -5205,4 +5302,41 @@ fn greedy_partition_merge_combines_identical_and_separates_divergent() {
         .iter()
         .any(|p| p.sites.len() == 80 && p.name.contains("g1") && p.name.contains("g2")));
     assert!(parts.iter().any(|p| p.sites.len() == 40 && p.name == "g3"));
+}
+
+#[test]
+fn protein_fo_frequencies_improve_likelihood() {
+    let fasta = "\
+>a\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ\n\
+>b\nMKTAYIAKQRQISFVKSQFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ\n\
+>c\nMKTAYVAKQRQISFVKSQFSRQLEERLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRK\n\
+>d\nMRTAYVAKQRQISFVKSQFSRQLEERLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFDVVHSLAKWKRK\n\
+>e\nMRTAYVAKQRQITFVKSHFSRQLEDRLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFDVVHSLAQWKRK\n";
+    let a = Alignment::read(fasta, true).unwrap();
+    let d = a.patterns(0);
+    let mut t_f = d.start_states(20);
+    let mut b_f = [Block::new("LG+F+G4", d.clone())];
+    for _ in 0..3 {
+        sweep(&mut t_f, &b_f);
+        b_f[0].update(&t_f);
+    }
+    let ll_f = b_f[0].score(&t_f);
+
+    let mut t_fo = d.start_states(20);
+    let mut b_fo = [Block::new("LG+FO+G4", d)];
+    for _ in 0..3 {
+        sweep(&mut t_fo, &b_fo);
+        b_fo[0].update(&t_fo);
+    }
+    let ll_fo = b_fo[0].score(&t_fo);
+    assert!(
+        ll_fo >= ll_f - 1e-4,
+        "expected LG+FO+G4 ({ll_fo}) >= LG+F+G4 ({ll_f})"
+    );
+    let sum_pi: f64 = b_fo[0].pi.iter().sum();
+    assert!((sum_pi - 1.0).abs() < 1e-9);
+    assert!(canonical("LGWAG+FO").is_err());
+    assert!(canonical("LG+F+FO").is_err());
+    assert_eq!(canonical("JC69+FO").unwrap(), "F81+FO");
+    assert_eq!(canonical("K80+FO").unwrap(), "HKY85+FO");
 }

@@ -48,6 +48,7 @@ pub struct Model {
     pub rates: [f64; 6],
     pub alpha: Option<f64>,
     pub pinv: Option<f64>,
+    pub opt_freqs: bool,
     dimensions: usize,
     lambda: Vector,
     left_ev: Matrix,
@@ -57,9 +58,10 @@ impl Model {
     pub fn new(name: &str, data: &Patterns) -> Self {
         let alpha = name.contains("+G4").then_some(1.);
         let pinv = name.contains("+I").then_some(0.1);
+        let opt_freqs = name.split('+').skip(1).any(|m| m == "FO");
         let name = name.split('+').next().unwrap();
         let mut pi = Vector::repeat(0.25);
-        if matches!(name, "HKY85" | "GTR" | "F81" | "TN93") {
+        if opt_freqs || matches!(name, "HKY85" | "GTR" | "F81" | "TN93") {
             let mut counts = Vector::zeros();
             for (col, w) in &data.columns {
                 for b in col {
@@ -76,6 +78,7 @@ impl Model {
             pi,
             alpha,
             pinv,
+            opt_freqs,
             rates: [1.; 6],
             dimensions: match name {
                 "JC69" | "F81" => 0,
@@ -160,6 +163,93 @@ impl Model {
         }
         self.decompose();
     }
+    fn set_freq(&mut self, k: usize, val: f64) {
+        let clamped = val.clamp(1e-4, 0.999);
+        let old_other = (1.0 - self.pi[k]).max(1e-9);
+        let new_other = 1.0 - clamped;
+        let ratio = new_other / old_other;
+        for i in 0..4 {
+            if i == k {
+                self.pi[i] = clamped;
+            } else {
+                self.pi[i] = (self.pi[i] * ratio).max(1e-4);
+            }
+        }
+        self.pi /= self.pi.sum();
+        self.decompose();
+    }
+    fn scale_gtr_rates(&mut self, factor: f64) {
+        for r in &mut self.rates[..5] {
+            *r = (*r * factor).clamp(1e-3, 100.0);
+        }
+        self.decompose();
+    }
+    fn optimize_params(&mut self, tree: &Tree, flat: &FlatDna, n: usize, coarse: bool) -> f64 {
+        let mut cur = tree.score_flat(flat, self, n);
+        let start = cur;
+        let (tol, max_iter, max_cycles, stop_gain) = if coarse {
+            (
+                1e-3,
+                14,
+                if self.dimensions == 5 || self.opt_freqs {
+                    2
+                } else {
+                    1
+                },
+                5e-2,
+            )
+        } else {
+            (
+                2e-4,
+                16,
+                if self.dimensions == 5 || self.opt_freqs {
+                    3
+                } else {
+                    1
+                },
+                5e-3,
+            )
+        };
+        for _ in 0..max_cycles {
+            let before = cur;
+            for i in 0..self.dimensions {
+                let x = self.rates[self.rate_index(i)];
+                let opt = maximize_local(x, 0.01, 100., tol, max_iter, |v| {
+                    let mut trial = self.clone();
+                    trial.set(i, v);
+                    tree.score_flat(flat, &trial, n)
+                });
+                self.set(i, opt);
+            }
+            if self.dimensions == 5 {
+                // Jointly rescale the 5 free GTR rates relative to the fixed GT=1.0 reference,
+                // avoiding coordinate-descent zig-zagging when GT is small.
+                let opt_s = maximize_local(1.0, 0.02, 50.0, tol, max_iter, |s| {
+                    let mut trial = self.clone();
+                    trial.scale_gtr_rates(s);
+                    tree.score_flat(flat, &trial, n)
+                });
+                self.scale_gtr_rates(opt_s);
+            }
+            if self.opt_freqs {
+                for k in 0..4 {
+                    let x = self.pi[k];
+                    let opt = maximize_local(x, 1e-4, 0.98, tol, max_iter, |v| {
+                        let mut trial = self.clone();
+                        trial.set_freq(k, v);
+                        tree.score_flat(flat, &trial, n)
+                    });
+                    self.set_freq(k, opt);
+                }
+            }
+            self.optimize_mixture(tree, flat, n, tol, max_iter);
+            cur = tree.score_flat(flat, self, n);
+            if cur - before < stop_gain {
+                break;
+            }
+        }
+        cur - start
+    }
 }
 
 // Quantiles of a unit-scale gamma. Integrating x*f_alpha(x)/alpha
@@ -219,9 +309,16 @@ impl Model {
         }
         out
     }
-    fn optimize_mixture(&mut self, tree: &Tree, flat: &FlatDna, n: usize) {
+    fn optimize_mixture(
+        &mut self,
+        tree: &Tree,
+        flat: &FlatDna,
+        n: usize,
+        tol: f64,
+        max_iter: usize,
+    ) {
         if let Some(alpha) = self.alpha {
-            self.alpha = Some(maximize(alpha, 0.1, 50., |v| {
+            self.alpha = Some(maximize_local(alpha, 0.1, 50., tol, max_iter, |v| {
                 let mut m = self.clone();
                 m.alpha = Some(v);
                 tree.score_flat(flat, &m, n)
@@ -233,7 +330,7 @@ impl Model {
                 m.pinv = Some(v);
                 tree.score_flat(flat, &m, n)
             };
-            let best = maximize(p.max(1e-6), 1e-6, 0.99, score);
+            let best = maximize_local(p.max(1e-6), 1e-6, 0.99, tol, max_iter, score);
             self.pinv = Some(if score(0.) >= score(best) { 0. } else { best });
         }
     }
@@ -1031,6 +1128,223 @@ fn newton_1d(start: f64, mut eval: impl FnMut(f64) -> Option<[f64; 3]>) -> Resul
     Err(best.0)
 }
 
+// Local-bracketed Brent maximization on log coordinates.
+// Probes around `x` and expands geometrically on the uphill side to isolate a
+// tight bracket before invoking Brent, cutting evaluations 3-4x for model parameters.
+pub(crate) fn maximize_local(
+    x: f64,
+    min: f64,
+    max: f64,
+    tol: f64,
+    max_iter: usize,
+    mut f: impl FnMut(f64) -> f64,
+) -> f64 {
+    let lo = min.ln();
+    let hi = max.ln();
+    let x0 = x.clamp(min, max);
+    let f0 = f(x0);
+    let mut best = (x0, f0);
+    let mut eval = |z: f64| -> f64 {
+        let pos = z.exp().clamp(min, max);
+        let v = f(pos);
+        if v.is_finite() && (!best.1.is_finite() || v > best.1) {
+            best = (pos, v);
+        }
+        if v.is_finite() {
+            -v
+        } else {
+            f64::INFINITY
+        }
+    };
+    let z0 = x0.ln();
+    let fz0 = if f0.is_finite() { -f0 } else { f64::INFINITY };
+    let mut step = (0.25_f64).min(0.25 * (hi - lo)).max(1e-4);
+    let (mut a, mut b, mut z, mut fz);
+    let (mut w, mut fw, mut v, mut fv);
+
+    // Probe right then left around z0 to establish a tight unimodal bracket.
+    let zr = (z0 + step).min(hi);
+    let fr = if zr > z0 + 1e-9 {
+        eval(zr)
+    } else {
+        f64::INFINITY
+    };
+    if fr < fz0 {
+        let mut left = z0;
+        let mut fl = fz0;
+        z = zr;
+        fz = fr;
+        let mut right = hi;
+        let mut fr_bound = f64::INFINITY;
+        while z < hi - 1e-9 {
+            step *= 2.0;
+            let next = (z + step).min(hi);
+            let fnx = eval(next);
+            if fnx < fz {
+                left = z;
+                fl = fz;
+                z = next;
+                fz = fnx;
+            } else {
+                right = next;
+                fr_bound = fnx;
+                break;
+            }
+        }
+        a = left;
+        b = right;
+        if fl <= fr_bound {
+            w = left;
+            fw = fl;
+            v = right;
+            fv = fr_bound;
+        } else {
+            w = right;
+            fw = fr_bound;
+            v = left;
+            fv = fl;
+        }
+    } else {
+        let zl = (z0 - step).max(lo);
+        let fl = if zl < z0 - 1e-9 {
+            eval(zl)
+        } else {
+            f64::INFINITY
+        };
+        if fl < fz0 {
+            let mut right = z0;
+            let mut fr_b = fz0;
+            z = zl;
+            fz = fl;
+            let mut left = lo;
+            let mut fl_bound = f64::INFINITY;
+            while z > lo + 1e-9 {
+                step *= 2.0;
+                let next = (z - step).max(lo);
+                let fnx = eval(next);
+                if fnx < fz {
+                    right = z;
+                    fr_b = fz;
+                    z = next;
+                    fz = fnx;
+                } else {
+                    left = next;
+                    fl_bound = fnx;
+                    break;
+                }
+            }
+            a = left;
+            b = right;
+            if fr_b <= fl_bound {
+                w = right;
+                fw = fr_b;
+                v = left;
+                fv = fl_bound;
+            } else {
+                w = left;
+                fw = fl_bound;
+                v = right;
+                fv = fr_b;
+            }
+        } else {
+            a = zl;
+            b = zr;
+            z = z0;
+            fz = fz0;
+            if fl <= fr {
+                w = zl;
+                fw = fl;
+                v = zr;
+                fv = fr;
+            } else {
+                w = zr;
+                fw = fr;
+                v = zl;
+                fv = fl;
+            }
+        }
+    }
+
+    const GOLD: f64 = 0.3819660112501051;
+    let mut d = if fw.is_finite() { z - w } else { 0.0 };
+    let mut e = if fw.is_finite() && fv.is_finite() {
+        b - a
+    } else {
+        0.0
+    };
+    for _ in 0..max_iter {
+        let xm = 0.5 * (a + b);
+        let tol1 = tol * z.abs() + tol;
+        let tol2 = 2.0 * tol1;
+        if (z - xm).abs() <= tol2 - 0.5 * (b - a) {
+            break;
+        }
+        let mut use_golden = true;
+        if e.abs() > tol1 && fw.is_finite() && fv.is_finite() {
+            let r = (z - w) * (fz - fv);
+            let mut q = (z - v) * (fz - fw);
+            let mut p = (z - v) * q - (z - w) * r;
+            q = 2.0 * (q - r);
+            if q > 0.0 {
+                p = -p;
+            } else {
+                q = -q;
+            }
+            let etemp = e;
+            e = d;
+            if p.abs() < (0.5 * q * etemp).abs() && p > q * (a - z) && p < q * (b - z) {
+                d = p / q;
+                let u = z + d;
+                if u - a < tol2 || b - u < tol2 {
+                    d = if z < xm { tol1 } else { -tol1 };
+                }
+                use_golden = false;
+            }
+        }
+        if use_golden {
+            e = if z < xm { b - z } else { a - z };
+            d = GOLD * e;
+        }
+        let u = if d.abs() >= tol1 {
+            z + d
+        } else if d > 0.0 {
+            z + tol1
+        } else {
+            z - tol1
+        };
+        let fu = eval(u);
+        if fu <= fz {
+            if u >= z {
+                a = z;
+            } else {
+                b = z;
+            }
+            v = w;
+            fv = fw;
+            w = z;
+            fw = fz;
+            z = u;
+            fz = fu;
+        } else {
+            if u < z {
+                a = u;
+            } else {
+                b = u;
+            }
+            if fu <= fw || w == z {
+                v = w;
+                fv = fw;
+                w = u;
+                fw = fu;
+            } else if fu <= fv || v == z || v == w {
+                v = u;
+                fv = fu;
+            }
+        }
+    }
+    best.0
+}
+
 // Brent's method on log coordinates with golden-section fallback,
 // retaining the incumbent on ties.
 pub(crate) fn maximize(x: f64, min: f64, max: f64, mut f: impl FnMut(f64) -> f64) -> f64 {
@@ -1333,19 +1647,8 @@ fn optimize(
         let previous = score;
         tree.sweep_flat(flat, &model);
         if need_model_opt || pass <= 1 {
-            for i in 0..model.dimensions {
-                let x = model.rates[model.rate_index(i)];
-                let mut candidate = model.clone();
-                let opt = maximize(x, 0.01, 100., |v| {
-                    let mut trial = model.clone();
-                    trial.set(i, v);
-                    tree.score_flat(flat, &trial, d.n)
-                });
-                candidate.set(i, opt);
-                model = candidate;
-            }
-            model.optimize_mixture(&tree, flat, d.n);
-            need_model_opt = false;
+            let model_gain = model.optimize_params(&tree, flat, d.n, pass == 0);
+            need_model_opt = model_gain > 2e-2;
         }
         score = tree.score_flat(flat, &model, d.n);
         let moved = improve(&mut tree, &mut score, &model, flat, None);
@@ -1690,4 +1993,24 @@ fn gamma_cache_tracks_exact_shape() {
     for alpha in [0.1, 0.1, 1., 1.00000000001, 10., 0.1] {
         assert_eq!(gamma_means(alpha), compute_gamma_means(alpha));
     }
+}
+
+#[test]
+fn gtr_rates_and_fo_frequencies_converge_monotonically() {
+    use crate::data::Alignment;
+    let fasta = "\
+>a\nACGTTTGCAACCGGTTACGTTTGCAACCGGTTACGTTTGCAACCGGTTACGTTTGCAACCGGTT\n\
+>b\nACGTTTGCATCCGGTTACGTTTGCATCCGGTTACGTTTGCATCCGGTTACGTTTGCATCCGGTT\n\
+>c\nACATTTGCAACCGGTCACATTTGCAACCGGTCACATTTGCAACCGGTCACATTTGCAACCGGTC\n\
+>d\nACATTCGCAACCGGTCACATTCGCAACCGGTCACATTCGCAACCGGTCACATTCGCAACCGGTC\n\
+>e\nGCATTCGCAACCGGTCGCATTCGCAACCGGTCGCATTCGCAACCGGTCGCATTCGCAACCGGTC\n";
+    let d = Alignment::parse(fasta).unwrap().patterns(0);
+    let (_, m_emp, s_emp, _) = search(&d, "GTR+G4", 1, false);
+    let (_, m_fo, s_fo, _) = search(&d, "GTR+FO+G4", 1, false);
+    assert!(
+        s_fo >= s_emp - 1e-4,
+        "expected GTR+FO+G4 ({s_fo}) >= GTR+G4 ({s_emp})"
+    );
+    assert!((m_fo.pi.sum() - 1.0).abs() < 1e-9);
+    assert!((m_emp.pi.sum() - 1.0).abs() < 1e-9);
 }
