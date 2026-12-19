@@ -1340,6 +1340,13 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     if args.model.contains("+R") || args.model.contains("+F") {
         return Err("UNREST supports optional +I and +G4 modifiers only".into());
     }
+    if matches!(args.support.as_str(), "tbe" | "sh-alrt" | "abayes" | "ufb") {
+        return Err(format!(
+            "UNREST supports standard bootstrap (--support bootstrap) or none, not {}",
+            args.support
+        )
+        .into());
+    }
     let a = Alignment::parse(&fs::read_to_string(&args.input)?)?;
     let d = a.patterns(0);
     if args.nj_only {

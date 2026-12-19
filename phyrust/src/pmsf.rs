@@ -6,7 +6,11 @@
 //! (`-sum_a pi_{j,a} Q_{j,aa} = 1`), matching IQ-TREE 2 `-fs` (`+SSF`).
 use crate::{
     data::{Alignment, Patterns},
-    linked::{self, matrices, normalize_freerate, support::tbe},
+    linked::{
+        self, matrices, normalize_freerate,
+        support::{split_correlation, tbe, tie_hash, FastRng, UfbootResult},
+        topology_key,
+    },
     ml::{gamma_means, maximize},
     selection::Criteria,
     tree::{Supports, Tree},
@@ -16,7 +20,7 @@ use nalgebra::DMatrix as Mat;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt::Write as FmtWrite,
     fs,
     io::{self, Write as IoWrite},
@@ -1114,6 +1118,295 @@ impl PmsfBlock {
             internal_edges.iter().map(eval_edge).collect()
         }
     }
+
+    /// Ultrafast Bootstrap (`--support ufb`) under the site-heterogeneous PMSF model
+    /// using bootstrap-guided frontier expansion and streaming RELL.
+    fn ufboot(&self, tree: &Tree, replicates: usize) -> UfbootResult {
+        let reps = replicates.max(100);
+        if tree.n < 4 {
+            return UfbootResult {
+                tree: tree.clone(),
+                support: BTreeMap::new(),
+                boot_trees: Vec::new(),
+                pool_size: 1,
+                rounds: 0,
+                corr: 1.0,
+            };
+        }
+        let m = self.n_sites;
+        let mut s2p = Vec::new();
+        for (j, &w) in self.weights.iter().enumerate() {
+            let cnt = w.round() as usize;
+            s2p.extend(std::iter::repeat_n(j as u32, cnt));
+        }
+        let total_sites = s2p.len();
+        let build_rep = |r: usize| -> Vec<u32> {
+            let mut rng = FastRng::new(
+                0x0F80_0726_u64.wrapping_add((r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            );
+            let mut counts = vec![0u32; m];
+            for _ in 0..total_sites {
+                counts[s2p[rng.range(total_sites)] as usize] += 1;
+            }
+            counts
+        };
+        let rell: Vec<Vec<u32>> = if reps >= 64 && rayon::current_num_threads() > 1 {
+            (0..reps).into_par_iter().map(build_rep).collect()
+        } else {
+            (0..reps).map(build_rep).collect()
+        };
+
+        let mut seen: HashSet<Vec<usize>> = HashSet::new();
+        let mut pool_trees: Vec<Tree> = Vec::new();
+        let mut pool_splits: Vec<Option<Vec<Vec<usize>>>> = Vec::new();
+        let mut pool_scores: Vec<f64> = Vec::new();
+        let mut best_boot_score = vec![f64::NEG_INFINITY; reps];
+        let mut best_boot_tree = vec![0usize; reps];
+        let mut best_boot_ties = vec![0u32; reps];
+        let mut best_ml_idx = 0usize;
+        let mut best_ml_score = f64::NEG_INFINITY;
+        let mut expanded: HashSet<usize> = HashSet::new();
+
+        let submit = |cands: Vec<(Tree, f64, Vec<f64>)>,
+                      seen: &mut HashSet<Vec<usize>>,
+                      pool_trees: &mut Vec<Tree>,
+                      pool_splits: &mut Vec<Option<Vec<Vec<usize>>>>,
+                      pool_scores: &mut Vec<f64>,
+                      best_boot_score: &mut [f64],
+                      best_boot_tree: &mut [usize],
+                      best_boot_ties: &mut [u32],
+                      best_ml_idx: &mut usize,
+                      best_ml_score: &mut f64| {
+            let mut batch: Vec<(usize, Vec<f64>)> = Vec::new();
+            for (t, s, sll) in cands {
+                if !s.is_finite() || !seen.insert(topology_key(&t)) {
+                    continue;
+                }
+                let idx = pool_trees.len();
+                pool_trees.push(t);
+                pool_splits.push(None);
+                pool_scores.push(s);
+                if s > *best_ml_score + 1e-8 {
+                    *best_ml_score = s;
+                    *best_ml_idx = idx;
+                }
+                batch.push((idx, sll));
+            }
+            if batch.is_empty() {
+                return;
+            }
+            let update = |(r, ((bs, bt), ties)): (usize, ((&mut f64, &mut usize), &mut u32))| {
+                let w = &rell[r];
+                for (idx, sll) in &batch {
+                    let mut sum = 0.0_f64;
+                    for (&c, &x) in w.iter().zip(sll.iter()) {
+                        if c != 0 {
+                            sum += c as f64 * x;
+                        }
+                    }
+                    if !sum.is_finite() {
+                        continue;
+                    }
+                    if sum > *bs + 1e-9 {
+                        *bs = sum;
+                        *bt = *idx;
+                        *ties = 1;
+                    } else if (sum - *bs).abs() <= 1e-9 {
+                        *ties += 1;
+                        if tie_hash(r, *idx).is_multiple_of(*ties as u64) {
+                            *bt = *idx;
+                        }
+                    }
+                }
+            };
+            if reps >= 64 && rayon::current_num_threads() > 1 {
+                best_boot_score
+                    .par_iter_mut()
+                    .zip(best_boot_tree.par_iter_mut())
+                    .zip(best_boot_ties.par_iter_mut())
+                    .enumerate()
+                    .for_each(update);
+            } else {
+                best_boot_score
+                    .iter_mut()
+                    .zip(best_boot_tree.iter_mut())
+                    .zip(best_boot_ties.iter_mut())
+                    .enumerate()
+                    .for_each(update);
+            }
+        };
+
+        let eval_shell = |parent: &Tree, seen: &HashSet<Vec<usize>>, cutoff: f64| {
+            let base_msgs = self.messages(parent);
+            let internal: Vec<usize> = (0..parent.edges.len())
+                .filter(|&e| {
+                    let [a, b] = parent.edges[e].ends;
+                    a >= parent.n && b >= parent.n
+                })
+                .collect();
+            let eval_one = |&e: &usize| -> Vec<(Tree, f64, Vec<f64>)> {
+                let mut out = Vec::new();
+                for (mut cand, _) in parent.around(e) {
+                    if seen.contains(&topology_key(&cand)) {
+                        continue;
+                    }
+                    let (mut caches, adj) = self.trial_caches(&cand, parent, &base_msgs, e);
+                    let s = self.optimize_edge(&mut cand, &mut caches, e, &adj, false);
+                    cand.edges[e].length = cand.edges[e].length.clamp(1e-7, 10.0);
+                    if !s.is_finite() || s < cutoff {
+                        continue;
+                    }
+                    let sll = self.site_log_likelihoods(&cand);
+                    let tot: f64 = sll.iter().zip(&self.weights).map(|(&l, &w)| w * l).sum();
+                    out.push((cand, tot, sll));
+                }
+                out
+            };
+            if internal.len() > 1 && rayon::current_num_threads() > 1 {
+                internal.par_iter().flat_map(eval_one).collect::<Vec<_>>()
+            } else {
+                internal.iter().flat_map(eval_one).collect::<Vec<_>>()
+            }
+        };
+
+        let split_freqs = |range: std::ops::Range<usize>,
+                           best_boot_tree: &[usize],
+                           pool_trees: &[Tree],
+                           pool_splits: &mut [Option<Vec<Vec<usize>>>]| {
+            let len = range.len();
+            let mut tc: BTreeMap<usize, usize> = BTreeMap::new();
+            for &idx in &best_boot_tree[range] {
+                *tc.entry(idx).or_default() += 1;
+            }
+            let mut sc: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+            for (idx, cnt) in tc {
+                let sp = pool_splits[idx].get_or_insert_with(|| pool_trees[idx].splits());
+                for s in sp.iter() {
+                    *sc.entry(s.clone()).or_default() += cnt;
+                }
+            }
+            sc.into_iter()
+                .map(|(s, c)| (s, c as f64 / len.max(1) as f64))
+                .collect::<BTreeMap<_, _>>()
+        };
+
+        // Wave 0: ML tree + all 1-step NNI neighbors.
+        let ml_sll = self.site_log_likelihoods(tree);
+        let ml_tot: f64 = ml_sll.iter().zip(&self.weights).map(|(&l, &w)| w * l).sum();
+        submit(
+            vec![(tree.clone(), ml_tot, ml_sll)],
+            &mut seen,
+            &mut pool_trees,
+            &mut pool_splits,
+            &mut pool_scores,
+            &mut best_boot_score,
+            &mut best_boot_tree,
+            &mut best_boot_ties,
+            &mut best_ml_idx,
+            &mut best_ml_score,
+        );
+        expanded.insert(0);
+        let shell0 = eval_shell(tree, &seen, f64::NEG_INFINITY);
+        submit(
+            shell0,
+            &mut seen,
+            &mut pool_trees,
+            &mut pool_splits,
+            &mut pool_scores,
+            &mut best_boot_score,
+            &mut best_boot_tree,
+            &mut best_boot_ties,
+            &mut best_ml_idx,
+            &mut best_ml_score,
+        );
+
+        // Frontier waves 1..=6.
+        let mut rounds_done = 0usize;
+        let mut last_corr = f64::NAN;
+        let mut prev_freqs = split_freqs(0..reps, &best_boot_tree, &pool_trees, &mut pool_splits);
+        if tree.n > 4 {
+            for wave in 1..=6 {
+                let mut wc: BTreeMap<usize, usize> = BTreeMap::new();
+                for &idx in &best_boot_tree {
+                    *wc.entry(idx).or_default() += 1;
+                }
+                let mut frontier: Vec<(usize, usize)> = wc
+                    .into_iter()
+                    .filter(|&(idx, c)| c >= 1 && !expanded.contains(&idx))
+                    .collect();
+                frontier.sort_by(|&(ia, ca), &(ib, cb)| {
+                    cb.cmp(&ca)
+                        .then_with(|| pool_scores[ib].total_cmp(&pool_scores[ia]))
+                });
+                frontier.truncate(4);
+                if frontier.is_empty() {
+                    break;
+                }
+                rounds_done = wave;
+                for (idx, _) in frontier {
+                    expanded.insert(idx);
+                    let parent = pool_trees[idx].clone();
+                    let cutoff = (pool_scores[idx] - 40.0).min(best_ml_score - 80.0);
+                    let cands = eval_shell(&parent, &seen, cutoff);
+                    submit(
+                        cands,
+                        &mut seen,
+                        &mut pool_trees,
+                        &mut pool_splits,
+                        &mut pool_scores,
+                        &mut best_boot_score,
+                        &mut best_boot_tree,
+                        &mut best_boot_ties,
+                        &mut best_ml_idx,
+                        &mut best_ml_score,
+                    );
+                }
+                let cur_freqs =
+                    split_freqs(0..reps, &best_boot_tree, &pool_trees, &mut pool_splits);
+                let r_conv = split_correlation(&prev_freqs, &cur_freqs);
+                last_corr = r_conv;
+                prev_freqs = cur_freqs;
+                if wave >= 2 && r_conv >= 0.995 {
+                    break;
+                }
+            }
+        }
+
+        let best_tree = pool_trees[best_ml_idx].clone();
+        let final_freqs = split_freqs(0..reps, &best_boot_tree, &pool_trees, &mut pool_splits);
+        let sup: BTreeMap<Vec<usize>, f64> = best_tree
+            .splits()
+            .into_iter()
+            .map(|s| {
+                (
+                    s.clone(),
+                    100.0 * final_freqs.get(&s).copied().unwrap_or(0.0),
+                )
+            })
+            .collect();
+        let half = reps / 2;
+        let corr = if last_corr.is_finite() {
+            last_corr
+        } else if half > 0 {
+            let f1 = split_freqs(0..half, &best_boot_tree, &pool_trees, &mut pool_splits);
+            let f2 = split_freqs(half..reps, &best_boot_tree, &pool_trees, &mut pool_splits);
+            split_correlation(&f1, &f2)
+        } else {
+            1.0
+        };
+        let btrees: Vec<Tree> = best_boot_tree
+            .iter()
+            .map(|&idx| pool_trees[idx].clone())
+            .collect();
+        UfbootResult {
+            tree: best_tree,
+            support: sup,
+            boot_trees: btrees,
+            pool_size: pool_trees.len(),
+            rounds: rounds_done,
+            corr,
+        }
+    }
 }
 
 fn newton_1d(start: f64, mut eval: impl FnMut(f64) -> Option<[f64; 3]>) -> Result<(f64, f64), f64> {
@@ -1373,7 +1666,7 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
             .collect()
     };
     let start_scores: Vec<f64> = runs.iter().map(|r| r.2).collect();
-    let (tree, block, score) = runs
+    let (mut tree, block, mut score) = runs
         .into_iter()
         .max_by(|a, b| a.2.total_cmp(&b.2))
         .ok_or("no PMSF starts completed")?;
@@ -1381,13 +1674,31 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         return Err("non-finite PMSF likelihood".into());
     }
 
-    // Branch support (bootstrap FBP / TBE, aBayes, SH-aLRT).
+    // Branch support (bootstrap FBP / TBE, UFBoot, aBayes, SH-aLRT).
     let mut support_counts = Supports::new();
     let mut float_supports: Option<BTreeMap<Vec<usize>, f64>> = None;
     let mut boot_trees_text = String::new();
     let mut support_scale = "percent";
+    let mut effective_bootstrap = args.bootstrap;
+    let mut ufb_meta: Option<(usize, usize, f64)> = None;
 
-    if args.support == "abayes" || args.support == "sh-alrt" {
+    if args.support == "ufb" {
+        let ufb_reps = if args.bootstrap > 0 {
+            args.bootstrap
+        } else {
+            1000
+        };
+        effective_bootstrap = ufb_reps;
+        let ufb = block.ufboot(&tree, ufb_reps);
+        tree = ufb.tree;
+        score = block.score(&tree);
+        float_supports = Some(ufb.support);
+        for bt in &ufb.boot_trees {
+            boot_trees_text.push_str(&bt.newick(&a.names, &Supports::new(), 0));
+            boot_trees_text.push('\n');
+        }
+        ufb_meta = Some((ufb.pool_size, ufb.rounds, ufb.corr));
+    } else if args.support == "abayes" || args.support == "sh-alrt" {
         float_supports = Some(block.local_branch_supports(&tree, &args.support));
         if args.support == "abayes" {
             support_scale = "fraction";
@@ -1464,12 +1775,18 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         args.model,
         tree.n,
         args.sitefreq.as_deref().unwrap_or(&sitefreq_out_path),
-        args.bootstrap,
+        effective_bootstrap,
         args.support,
         args.search,
         args.starts,
         now.elapsed().as_secs_f64(),
     );
+    if let Some((pool_size, rounds, corr)) = ufb_meta {
+        writeln!(
+            stats,
+            "ufboot_trees={pool_size}\nufboot_rounds={rounds}\nufboot_corr={corr:.4}"
+        )?;
+    }
     writeln!(stats, "k={k}\nAIC={}\nBIC={}", criteria.aic, criteria.bic)?;
     if let Some(v) = criteria.aicc {
         writeln!(stats, "AICc={v}")?;

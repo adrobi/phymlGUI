@@ -40,8 +40,8 @@ struct Args {
     threads: usize,
     #[arg(long, default_value_t = 0)]
     bootstrap: usize,
-    /// Branch support method: bootstrap (FBP), tbe, sh-alrt, abayes, or none.
-    #[arg(long, default_value="bootstrap", value_parser=["bootstrap","tbe","sh-alrt","abayes","none"])]
+    /// Branch support method: bootstrap (FBP), tbe, ufb (Ultrafast Bootstrap), sh-alrt, abayes, or none.
+    #[arg(long, default_value="bootstrap", value_parser=["bootstrap","tbe","ufb","sh-alrt","abayes","none"])]
     support: String,
     /// Edge-proportional partition rates (one relative rate multiplier per partition).
     #[arg(long)]

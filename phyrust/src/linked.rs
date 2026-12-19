@@ -1551,6 +1551,30 @@ impl Block {
                     }
                     continue;
                 }
+                if c.coeff.nrows() == 4 {
+                    let f0: [f64; 4] = std::array::from_fn(|i| (lambda[i] * x * c.rate).exp());
+                    let f1: [f64; 4] = std::array::from_fn(|i| f0[i] * lambda[i] * c.rate);
+                    let f2: [f64; 4] = std::array::from_fn(|i| f1[i] * lambda[i] * c.rate);
+                    let data = c.coeff.as_slice();
+                    for j in 0..len {
+                        let base = 4 * j;
+                        let c0 = data[base];
+                        let c1 = data[base + 1];
+                        let c2 = data[base + 2];
+                        let c3 = data[base + 3];
+                        let vp = c0 * f0[0] + c1 * f0[1] + c2 * f0[2] + c3 * f0[3];
+                        if !(vp > 0. && vp.is_finite()) {
+                            return None;
+                        }
+                        let vd = c0 * f1[0] + c1 * f1[1] + c2 * f1[2] + c3 * f1[3];
+                        let vh = c0 * f2[0] + c1 * f2[1] + c2 * f2[2] + c3 * f2[3];
+                        let w = c.scale[j];
+                        p[j] += w * vp;
+                        d[j] += w * vd;
+                        h[j] += w * vh;
+                    }
+                    continue;
+                }
                 let mut factor = lambda.map(|v| (v * x * c.rate).exp());
                 let mut valid = true;
                 class_dots(&c.coeff, &factor, |j, v| {
@@ -1864,6 +1888,16 @@ impl Block {
         }
     }
 
+    fn from_dna_model(model: &str, data: Patterns, m: &crate::ml::Model) -> Self {
+        let mut blk = Self::new(model, data);
+        blk.pi = m.pi.as_slice().to_vec();
+        blk.rates = m.rates.to_vec();
+        blk.alpha = m.alpha;
+        blk.pinv = m.pinv;
+        blk.rebuild_single_kernel();
+        blk
+    }
+
     fn rebuild_single_kernel(&mut self) {
         self.kernels[0].0 = Kernel::new(&self.pi, &self.rates);
         for (j, (col, _)) in self.data.columns.iter().enumerate() {
@@ -2072,7 +2106,7 @@ fn optimize_with_links(
     let f = |x| blocks.iter().zip(&terms).map(|(b, c)| b.eval(c, x)).sum();
     let initial = t.edges[e].length;
     let protein = blocks.iter().all(|b| b.pi.len() == 20);
-    let fitted = if !cfg!(feature = "reference") && protein {
+    let fitted = if !cfg!(feature = "reference") {
         newton_edge(initial, |x| {
             let mut total = [0.; 3];
             for (b, c) in blocks.iter().zip(&terms) {
@@ -2508,7 +2542,7 @@ impl SprWorkspace {
 // Canonical rooted encoding of an unrooted labelled binary tree. Root
 // on tip zero and order sibling subtrees by their minimum tip. A token
 // n marks a fork, so neither branch lengths nor node IDs affect the key.
-fn topology_key(tree: &Tree) -> Vec<usize> {
+pub(crate) fn topology_key(tree: &Tree) -> Vec<usize> {
     let n = tree.n;
     let links = adjacency(tree);
     let mut parent = vec![usize::MAX; 2 * n - 2];
@@ -3836,13 +3870,30 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     };
     let mut ensemble = guided::Ensemble::default();
     let mut finalists = Vec::new();
-    let (tree, b, scores) = match reused {
-        Some(fit) if !args.guided && args.starts == 1 => fit,
-        _ => search_record(&a, &parts, args, 0, &mut ensemble, &mut finalists)?,
-    };
+    let fast_single_dna = !aa
+        && !partitioned
+        && !parts[0].model.contains("+R")
+        && args.starts == 1
+        && reused.is_none();
+    let (mut tree, b, scores) =
+        if let Some(fit) = reused.filter(|_| !args.guided && args.starts == 1) {
+            fit
+        } else if fast_single_dna {
+            let (t, m, score, sc) =
+                crate::ml::search(&data, &parts[0].model, args.starts, args.search == "SPR");
+            if !score.is_finite() {
+                return Err("non-finite likelihood".into());
+            }
+            let blk = Block::from_dna_model(&parts[0].model, data.clone(), &m);
+            (t, vec![blk], sc)
+        } else {
+            search_record(&a, &parts, args, 0, &mut ensemble, &mut finalists)?
+        };
     let mut support_counts = Supports::new();
     let mut boot_trees = Vec::new();
     let mut trees = String::new();
+    let mut ufb_meta: Option<(usize, usize, f64)> = None;
+    let mut effective_bootstrap = args.bootstrap;
     let need_boot = args.bootstrap > 0 && matches!(args.support.as_str(), "bootstrap" | "tbe");
     if need_boot {
         let boot_width = outer_width(args.bootstrap, cache_bytes(&b));
@@ -3880,6 +3931,26 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     let tree_newick = match args.support.as_str() {
+        "ufb" => {
+            let ufb_reps = if args.bootstrap > 0 {
+                args.bootstrap
+            } else {
+                1000
+            };
+            effective_bootstrap = ufb_reps;
+            let ufb = support::ufboot(&tree, &b, &finalists, ufb_reps);
+            tree = ufb.tree;
+            for bt in &ufb.boot_trees {
+                writeln!(trees, "{}", bt.newick(&a.names, &Supports::new(), 0))?;
+            }
+            ufb_meta = Some((ufb.pool_size, ufb.rounds, ufb.corr));
+            let labels: BTreeMap<_, _> = ufb
+                .support
+                .into_iter()
+                .map(|(s, v)| (s, format!("{v:.1}")))
+                .collect();
+            tree.newick_labeled(&a.names, &labels)
+        }
         "tbe" => {
             let labels: BTreeMap<_, _> = support::tbe(&tree, &boot_trees)
                 .into_iter()
@@ -3914,12 +3985,18 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         "model={}\ndatatype={alphabet}\ntaxa={}\nlnL={total:.10}\nbootstrap={}\nsupport_method={}\nsearch={}\nstarts={}\nstart_lnL={scores:?}\ntime={:.3} seconds\n",
         chosen,
         tree.n,
-        args.bootstrap,
+        effective_bootstrap,
         args.support,
         args.search,
         scores.len(),
         now.elapsed().as_secs_f64()
     );
+    if let Some((pool_size, rounds, corr)) = ufb_meta {
+        writeln!(
+            stats,
+            "ufboot_trees={pool_size}\nufboot_rounds={rounds}\nufboot_corr={corr:.4}"
+        )?;
+    }
     stats.push_str(&report);
     let k = parameter_count(tree.n, &parts, args.proportional);
     let criteria = Criteria::from_count(k, len, total);
@@ -3978,7 +4055,7 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     if finalists.len() >= 2 {
         diagnostics::write_topology_tests(&format!("{prefix}.tests.tsv"), &finalists, 10_000)?;
     }
-    if need_boot {
+    if !trees.is_empty() {
         fs::write(format!("{prefix}.boot"), trees)?;
     }
     if args.asr {

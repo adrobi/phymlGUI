@@ -28,6 +28,7 @@ impl PairMove {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Nni {
     pub edge: usize,
     pub index: usize,
