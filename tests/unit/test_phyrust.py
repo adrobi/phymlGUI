@@ -893,3 +893,73 @@ def test_ml_frequencies_fo_dna_and_protein(tmp_path):
         iq_ll = float(m.group(1))
         assert ll_aa_fo >= iq_ll - 5e-2
         assert abs(ll_aa_fo - iq_ll) < 0.2
+
+
+def test_ufboot_dna_protein_and_pmsf(tmp_path):
+    """UFBoot (--support ufb) produces 1000 RELL trees, high true-clade support, and works on PMSF."""
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    # Contract: ufb allowed on DNA/AA/PMSF, rejected on UNREST.
+    assert not engine.validate(
+        dict(datatype='nt', model='GTR+FO+G4', support_method='ufb',
+             bootstrap_replicates='1000', mpi_np='2', phyrust_path=__file__),
+        paths,
+    )
+    assert engine.validate(
+        dict(datatype='nt', model='UNREST+G4', support_method='ufb',
+             bootstrap_replicates='1000', mpi_np='2', phyrust_path=__file__),
+        paths,
+    )
+
+    dna = tmp_path / 'ufb_dna.fa'
+    dna.write_text(
+        '>a\nAAAAAAAAAAAAAAAACCCCCCCCCCCCCCCCGGGGGGGGGGGGGGGG\n'
+        '>b\nAAAAAAAAAAAAAAAACCCCCCCCCCCCCCCCGGGGGGGGGGGGGGGG\n'
+        '>c\nTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAACCCCCCCCCCCCCC\n'
+        '>d\nTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAACCCCCCCCCCCCCC\n'
+        '>e\nGGGGGGGGGGGGGGGGTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAA\n'
+        '>f\nGGGGGGGGGGGGGGGGTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAA\n',
+        encoding='utf-8',
+    )
+    params = dict(datatype='nt', model='GTR+G4', support_method='ufb',
+                  bootstrap_replicates='1000', mpi_np='2')
+    subprocess.run(engine.command(exe, str(dna), params), check=True)
+    outputs = engine.outputs(str(dna))
+    stats = engine.parse_stats(outputs)
+    assert stats['support_method'] == 'ufb'
+    assert int(stats['bootstrap']) == 1000
+    assert int(stats['ufboot_trees']) >= 3
+    assert float(stats['ufboot_corr']) >= 0.90
+    boot_list = list(Phylo.parse(outputs.boot_trees, 'newick'))
+    assert len(boot_list) == 1000
+    tree = Phylo.read(outputs.tree, 'newick')
+    confs = [float(n.confidence) for n in tree.get_nonterminals() if n.confidence is not None]
+    assert len(confs) == 3 and all(c >= 95.0 for c in confs)
+
+    # PMSF + UFBoot in one command.
+    aa = tmp_path / 'ufb_pmsf.fa'
+    aa.write_text(
+        '>a\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNL\n'
+        '>b\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNL\n'
+        '>c\nWWWWWWWWWWWWWWWWYYYYYYYYYYYYYYYYFFFFFFFFFFFFFFFF\n'
+        '>d\nWWWWWWWWWWWWWWWWYYYYYYYYYYYYYYYYFFFFFFFFFFFFFFFF\n'
+        '>e\nDDDDDDDDDDDDDDDDEEEEEEEEEEEEEEEEKKKKKKKKKKKKKKKK\n'
+        '>f\nDDDDDDDDDDDDDDDDEEEEEEEEEEEEEEEEKKKKKKKKKKKKKKKK\n',
+        encoding='utf-8',
+    )
+    pmsf_params = dict(datatype='aa', model='LG+C10+G4+PMSF', support_method='ufb',
+                       bootstrap_replicates='500', mpi_np='2')
+    assert not engine.validate(dict(pmsf_params, phyrust_path=__file__), paths)
+    subprocess.run(engine.command(exe, str(aa), pmsf_params), check=True)
+    p_out = engine.outputs(str(aa))
+    p_stats = engine.parse_stats(p_out)
+    assert p_stats['pmsf'] == 'true' and p_stats['support_method'] == 'ufb'
+    assert int(p_stats['bootstrap']) == 500
+    assert len(list(Phylo.parse(p_out.boot_trees, 'newick'))) == 500
+    p_tree = Phylo.read(p_out.tree, 'newick')
+    p_confs = [float(n.confidence) for n in p_tree.get_nonterminals() if n.confidence is not None]
+    assert len(p_confs) == 3 and all(c >= 95.0 for c in p_confs)

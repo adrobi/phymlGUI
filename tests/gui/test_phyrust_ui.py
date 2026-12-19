@@ -358,3 +358,27 @@ def test_partition_dialog_presets_and_validation(window, qtbot):
     window.result_tabs.show_stats(fake)
     assert 'p_AU' in window.result_tabs.topology_tests.keys
     assert window.result_tabs.topology_tests.rowCount() == 1
+
+
+def test_ufboot_and_fo_models_in_gui(window):
+    from phyml_core.engines import ENGINES
+    from phyml_core.runner import FileResult
+    window.params.set_engine(ENGINES['phyrust'])
+    window.params.set_params(dict(datatype='nt', model='GTR+FO+G4', support_method='ufb',
+                                  bootstrap_replicates='1000'))
+    cfg = window.params.params()
+    assert cfg['model'] == 'GTR+FO+G4'
+    assert cfg['support_method'] == 'ufb'
+    assert window.params.le_bootstrap_replicates.isEnabled()
+
+    window.params.set_params(dict(datatype='aa', model='LG+FO+G4', support_method='ufb'))
+    assert window.params.params()['model'] == 'LG+FO+G4'
+
+    fake = FileResult(
+        file='demo.fa', status='ok', tree='',
+        stats={'ufboot_trees': '240', 'ufboot_corr': '0.9992'},
+    )
+    window.result_tabs.show_stats(fake)
+    vals = [window.result_tabs.stats_table.item(i, 1).text()
+            for i in range(window.result_tabs.stats_table.rowCount())]
+    assert '240' in vals and '0.9992' in vals

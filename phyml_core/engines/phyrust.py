@@ -54,17 +54,17 @@ class PhyRust(Engine):
         if model == 'PARTITIONED' and not os.path.isfile(param_text(params, 'phyrust_partitions')):
             issues.append(Issue('error', 'phyrust_missing_parts'))
         method = param_text(params, 'support_method', '0')
-        if method not in ('bootstrap', 'tbe', 'sh-alrt', 'abayes', '0'):
+        if method not in ('bootstrap', 'tbe', 'ufb', 'sh-alrt', 'abayes', '0'):
             issues.append(Issue('error', 'invalid_support'))
-        elif model.startswith('UNREST') and method in ('tbe', 'sh-alrt', 'abayes'):
+        elif model.startswith('UNREST') and method in ('tbe', 'ufb', 'sh-alrt', 'abayes'):
             issues.append(Issue('error', 'invalid_support'))
         search = param_text(params, 'phyrust_search', 'NNI')
         guided_ok = datatype == 'aa' and not model.startswith('AUTO-') and model != 'PARTITIONED'
         if search not in ('NNI', 'SPR') and not (search == 'GUIDED' and guided_ok):
             issues.append(Issue('error', 'invalid_option', ('phyrust_search',)))
         fields = [('mpi_np', '1', 1024), ('phyrust_starts', '1', 16)]
-        if method in ('bootstrap', 'tbe'):
-            fields.append(('bootstrap_replicates', '100', 100000))
+        if method in ('bootstrap', 'tbe', 'ufb'):
+            fields.append(('bootstrap_replicates', '1000' if method == 'ufb' else '100', 100000))
         for key, default, limit in fields:
             value = param_text(params, key, default)
             if len(value) > 10 or not positive_int(value) or int(value) > limit:
@@ -108,6 +108,9 @@ class PhyRust(Engine):
         elif method == 'tbe':
             cmd.extend(['--support', 'tbe',
                         '--bootstrap', param_text(params, 'bootstrap_replicates', '100')])
+        elif method == 'ufb':
+            cmd.extend(['--support', 'ufb',
+                        '--bootstrap', param_text(params, 'bootstrap_replicates', '1000')])
         elif method in ('sh-alrt', 'abayes'):
             cmd.extend(['--support', method])
         return cmd

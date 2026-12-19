@@ -202,6 +202,9 @@ class ResultsPanel(QTabWidget):
                 fields.append(('phyrust_gcf_loci', 'gcf_loci'))
             if last.stats.get('asr_nodes'):
                 fields.append(('phyrust_asr_nodes', 'asr_nodes'))
+            if last.stats.get('ufboot_trees'):
+                fields.extend([('phyrust_ufb_trees', 'ufboot_trees'),
+                               ('phyrust_ufb_corr', 'ufboot_corr')])
             if last.stats.get('pinv'):
                 fields.append(('stats_field_pinv', 'pinv'))
             if last.stats.get('freerate'):

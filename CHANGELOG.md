@@ -7,6 +7,8 @@ All notable changes to phymlGUI are documented here. The format follows
 ## [2.3.0] — Unreleased
 
 ### Added
+- **Ultrafast Bootstrap (`--support ufb`; UFBoot2-style; Minh et al., 2013; Hoang et al., 2018)** with bootstrap-guided frontier expansion, online constant-memory streaming RELL, deterministic tie-breaking for polytomies, `.phyrust.boot` export, and support across DNA, protein, FreeRate, `+C10/+C20/+C60`, `PARTITIONED`, and `+PMSF` models (1.0×–10.5× faster than IQ-TREE 2 `-bb 1000` with `r = 0.988–1.000` and `MAE = 0.0%–1.6%` on `primates`, `anolis`, `chloroplast`, and `yeast`).
+- **ML equilibrium frequency optimization (`+FO`)** for DNA (`F81+FO`, `HKY85+FO`, `TN93+FO`, `GTR+FO`) and protein models (`LG+FO`, `WAG+FO`, `JTT+FO`, `VT+FO`, `MTREV+FO`, `CPREV+FO`, `Q.PFAM+FO`), matching IQ-TREE 2 `+FO` and RAxML-NG `+FO`.
 - **Extended fast ModelFinder (`AUTO-FULL`, `AUTO-FULL-BIC`, `AUTO-FULL-AIC`, `AUTO-FULL-AICc`)**: two-stage guide-tree screening across all 9 empirical protein matrices / 6 DNA models, FreeRate (`+R2..+R4`), and site-heterogeneous profile mixtures (`+C10`, `+C20`), followed by full ML tree search on the winning model.
 - **`+C60` empirical profile mixture** (Quang, Gascuel & Lartillot, 2008; 60 AA frequency profiles) and **EM mixture weight optimization (`+W`)** for `+C10+W`, `+C20+W`, `+C60+W`, and `LGWAG+W` (cross-verified against IQ-TREE 2 `LG+FMIX{C60pi1..60}` to `< 2e-3` lnL).
 - **PMSF site-heterogeneous approximation (`+PMSF`; Wang et al., 2018)** for `+C10`, `+C20`, and `+C60` (e.g. `LG+C60+W+G4+PMSF`), with IQ-TREE-compatible `.sitefreq` export and `--sitefreq` import (cross-verified against IQ-TREE 2 `-fs` to `4.6e-5` lnL; 6.0× faster than full `LG+C60+G4` on `primates`).
@@ -24,6 +26,7 @@ All notable changes to phymlGUI are documented here. The format follows
 - **$O(n)$ `UNREST` ML rooting and rooted branch sweeps** (`phyrust/src/unrest.rs`): postorder+preorder directional message passing for all $2n-3$ candidate roots and upper/lower message passing for all $2n-2$ rooted branches (8.5× end-to-end speedup on `anolis` `UNREST+G4`, `< 1e-11` exactness vs brute-force pruning).
 
 ### Fixed
+- **GTR substitution rate convergence** (`phyrust/src/ml.rs`, `phyrust/src/linked.rs`): added joint 5-rate rescaling against `GT=1.0`, continued model optimization while `model_gain > 2e-2`, added local-bracketed Brent (`maximize_local`) cutting model-parameter evaluations 3–4×, and enabled fused 4-state Newton-Raphson branch optimization for DNA in `linked.rs` (eliminated the `--starts 1` stagnation on 127k-site `yeast`, matching IQ-TREE 2 and RAxML-NG).
 - Corrected `aBayes` branch support scale (`fraction`) in `MainWindow` when loading PhyRust trees.
 
 ## [2.2.0] — 2026-12-18

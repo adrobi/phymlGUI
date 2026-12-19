@@ -203,6 +203,7 @@ class ParamsPanel(QWidget):
                 self.cb_support_method.addItem('SH-aLRT (1000)', '-4')
                 self.cb_support_method.addItem('SH-aLRT (1000) + UFBoot', 'both')
             elif engine.key == 'phyrust':
+                self.cb_support_method.addItem(_t('supp_ufb'), 'ufb')
                 self.cb_support_method.addItem(_t('supp_tbe'), 'tbe')
                 self.cb_support_method.addItem('SH-aLRT (1000)', 'sh-alrt')
                 self.cb_support_method.addItem(_t('supp_abayes'), 'abayes')
@@ -335,7 +336,7 @@ class ParamsPanel(QWidget):
         self._field_changed()
 
     def _toggle_bootstrap_input(self):
-        is_bootstrap = self.cb_support_method.currentData() in ("bootstrap", "both", "tbe")
+        is_bootstrap = self.cb_support_method.currentData() in ("bootstrap", "both", "tbe", "ufb")
         self.le_bootstrap_replicates.setEnabled(is_bootstrap)
         self.rx['raxml_metric'].setEnabled(is_bootstrap)
         self.rx['raxml_count'].setEnabled(self.rx['raxml_start'].currentData() != 'auto')
