@@ -1787,17 +1787,32 @@ pub(crate) fn joint_rates(
 }
 
 pub fn search(d: &Patterns, name: &str, count: usize, spr: bool) -> (Tree, Model, f64, Vec<f64>) {
+    search_seeded(d, name, count, spr, 42)
+}
+
+pub fn search_seeded(
+    d: &Patterns,
+    name: &str,
+    count: usize,
+    spr: bool,
+    seed: u64,
+) -> (Tree, Model, f64, Vec<f64>) {
     let flat = FlatDna::from_patterns(d);
-    let starts: Vec<(usize, Tree)> = d.start().starts(count).into_iter().enumerate().collect();
+    let starts: Vec<(usize, Tree)> = d
+        .start()
+        .starts_seeded(count, seed)
+        .into_iter()
+        .enumerate()
+        .collect();
     let runs: Vec<(Tree, Model, f64)> = if starts.len() > 1 && rayon::current_num_threads() > 1 {
         starts
             .into_par_iter()
-            .map(|(i, start)| optimize(d, &flat, name, start, spr, 42 + i as u64))
+            .map(|(i, start)| optimize(d, &flat, name, start, spr, seed.wrapping_add(i as u64)))
             .collect()
     } else {
         starts
             .into_iter()
-            .map(|(i, start)| optimize(d, &flat, name, start, spr, 42 + i as u64))
+            .map(|(i, start)| optimize(d, &flat, name, start, spr, seed.wrapping_add(i as u64)))
             .collect()
     };
     let mut scores = Vec::with_capacity(runs.len());

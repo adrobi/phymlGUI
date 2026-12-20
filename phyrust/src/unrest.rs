@@ -1340,7 +1340,10 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     if args.model.contains("+R") || args.model.contains("+F") {
         return Err("UNREST supports optional +I and +G4 modifiers only".into());
     }
-    if matches!(args.support.as_str(), "tbe" | "sh-alrt" | "abayes" | "ufb") {
+    if matches!(
+        args.support.as_str(),
+        "tbe" | "sh-alrt" | "sh-alrt+ufb" | "abayes" | "ufb"
+    ) {
         return Err(format!(
             "UNREST supports standard bootstrap (--support bootstrap) or none, not {}",
             args.support

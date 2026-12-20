@@ -40,9 +40,21 @@ struct Args {
     threads: usize,
     #[arg(long, default_value_t = 0)]
     bootstrap: usize,
-    /// Branch support method: bootstrap (FBP), tbe, ufb (Ultrafast Bootstrap), sh-alrt, abayes, or none.
-    #[arg(long, default_value="bootstrap", value_parser=["bootstrap","tbe","ufb","sh-alrt","abayes","none"])]
+    /// Branch support method: bootstrap (FBP), tbe, ufb (Ultrafast Bootstrap), sh-alrt, sh-alrt+ufb, abayes, or none.
+    #[arg(long, default_value="bootstrap", value_parser=["bootstrap","tbe","ufb","sh-alrt","sh-alrt+ufb","abayes","none"])]
     support: String,
+    /// Optional explicit PRNG seed for reproducible multi-start, SPR, bootstrap, and UFBoot runs.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// User-supplied Newick tree: used as starting tree for search, or kept fixed with --evaluate.
+    #[arg(long)]
+    tree: Option<String>,
+    /// Keep --tree topology fixed and optimize branch lengths, model parameters, and diagnostics only.
+    #[arg(long)]
+    evaluate: bool,
+    /// Evaluate a Newick file of candidate topologies (2+ trees) with KH, SH, AU, and ELW tests (.tests.tsv).
+    #[arg(long)]
+    test_trees: Option<String>,
     /// Edge-proportional partition rates (one relative rate multiplier per partition).
     #[arg(long)]
     proportional: bool,
@@ -118,6 +130,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.support == "tbe" && args.bootstrap == 0 {
         return Err("--support tbe requires --bootstrap N (N >= 1)".into());
     }
+    if args.evaluate && args.tree.is_none() {
+        return Err("--evaluate requires --tree <FILE>".into());
+    }
+    if args.nj_only && (args.evaluate || args.tree.is_some() || args.test_trees.is_some()) {
+        return Err("--nj-only cannot be combined with --tree, --evaluate, or --test-trees".into());
+    }
     if !(1..=16).contains(&args.starts)
         || !(1..=1024).contains(&args.threads)
         || args.bootstrap > 100000
@@ -141,6 +159,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || args.proportional
         || args.scfl
         || args.asr
+        || args.tree.is_some()
+        || args.evaluate
+        || args.test_trees.is_some()
         || args.support != "bootstrap"
         || (args.model.starts_with("AUTO-") && args.datatype.as_deref() == Some("aa"))
     {
@@ -163,7 +184,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         score,
         name,
         stats: details,
-    } = selection::fit(&d, &args.model, args.starts, spr)?;
+    } = if let Some(seed) = args.seed {
+        if args.model.starts_with("AUTO-") {
+            selection::fit(&d, &args.model, args.starts, spr)?
+        } else {
+            let (t, m, score, scores) = ml::search_seeded(&d, &args.model, args.starts, spr, seed);
+            let total_sites: usize = d.columns.iter().map(|(_, w)| *w).sum();
+            let c = selection::Criteria::new(&args.model, d.n, total_sites, score);
+            let mut stats = format!(
+                "k={}\nAIC={}\nBIC={}\nstarts={}\nstart_lnL={scores:?}\nsearch={}\nseed={seed}\n",
+                c.k,
+                c.aic,
+                c.bic,
+                args.starts,
+                if spr { "SPR" } else { "NNI" }
+            );
+            if let Some(aicc) = c.aicc {
+                stats.push_str(&format!("AICc={aicc}\n"));
+            }
+            selection::Fit {
+                tree: t,
+                model: m,
+                score,
+                name: args.model.clone(),
+                stats,
+            }
+        }
+    } else {
+        selection::fit(&d, &args.model, args.starts, spr)?
+    };
     if !score.is_finite() {
         return Err("non-finite likelihood".into());
     }

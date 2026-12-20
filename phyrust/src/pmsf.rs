@@ -1674,15 +1674,16 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         return Err("non-finite PMSF likelihood".into());
     }
 
-    // Branch support (bootstrap FBP / TBE, UFBoot, aBayes, SH-aLRT).
+    // Branch support (bootstrap FBP / TBE, UFBoot, SH-aLRT+UFBoot, aBayes, SH-aLRT).
     let mut support_counts = Supports::new();
     let mut float_supports: Option<BTreeMap<Vec<usize>, f64>> = None;
+    let mut dual_labels: Option<BTreeMap<Vec<usize>, String>> = None;
     let mut boot_trees_text = String::new();
     let mut support_scale = "percent";
     let mut effective_bootstrap = args.bootstrap;
     let mut ufb_meta: Option<(usize, usize, f64)> = None;
 
-    if args.support == "ufb" {
+    if args.support == "ufb" || args.support == "sh-alrt+ufb" {
         let ufb_reps = if args.bootstrap > 0 {
             args.bootstrap
         } else {
@@ -1692,12 +1693,25 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         let ufb = block.ufboot(&tree, ufb_reps);
         tree = ufb.tree;
         score = block.score(&tree);
-        float_supports = Some(ufb.support);
         for bt in &ufb.boot_trees {
             boot_trees_text.push_str(&bt.newick(&a.names, &Supports::new(), 0));
             boot_trees_text.push('\n');
         }
         ufb_meta = Some((ufb.pool_size, ufb.rounds, ufb.corr));
+        if args.support == "sh-alrt+ufb" {
+            let sh = block.local_branch_supports(&tree, "sh-alrt");
+            let labels: BTreeMap<Vec<usize>, String> = ufb
+                .support
+                .into_iter()
+                .map(|(s, u)| {
+                    let sh_v = sh.get(&s).copied().unwrap_or(0.0);
+                    (s, format!("{sh_v:.1}/{u:.1}"))
+                })
+                .collect();
+            dual_labels = Some(labels);
+        } else {
+            float_supports = Some(ufb.support);
+        }
     } else if args.support == "abayes" || args.support == "sh-alrt" {
         float_supports = Some(block.local_branch_supports(&tree, &args.support));
         if args.support == "abayes" {
@@ -1742,7 +1756,9 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         fs::write(format!("{prefix}.boot"), boot_trees_text)?;
     }
 
-    let nwk = if let Some(fsup) = &float_supports {
+    let nwk = if let Some(labels) = &dual_labels {
+        tree.newick_labeled(&a.names, labels)
+    } else if let Some(fsup) = &float_supports {
         let labels: BTreeMap<Vec<usize>, String> = fsup
             .iter()
             .map(|(k, &v)| {

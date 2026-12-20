@@ -565,6 +565,7 @@ pub(super) fn ufboot(
     blocks: &[Block],
     finalists: &[(Tree, Vec<Block>, f64)],
     replicates: usize,
+    seed: Option<u64>,
 ) -> UfbootResult {
     let reps = replicates.max(100);
     if tree.n < 4 {
@@ -578,7 +579,9 @@ pub(super) fn ufboot(
         };
     }
     let total_pats: usize = blocks.iter().map(|b| b.data.columns.len()).sum();
-    let rell = rell_weights_blocks(blocks, reps, 0x0F80_0726);
+    let rell_seed = seed.map_or(0x0F80_0726, |s| s ^ 0x0F80_0726);
+    let pert_seed = seed.map_or(0x570C_4A57_2026, |s| s.rotate_left(17) ^ 0x570C_4A57_2026);
+    let rell = rell_weights_blocks(blocks, reps, rell_seed);
     let mut pool = UfbootPool::new(reps);
     let mut expanded: HashSet<usize> = HashSet::new();
 
@@ -635,7 +638,7 @@ pub(super) fn ufboot(
         let max_topos = if tree.n == 5 { 15usize } else { usize::MAX };
         let max_waves = 8usize;
         let batch_expand = 5usize;
-        let mut rng = FastRng::new(0x570C_4A57_2026);
+        let mut rng = FastRng::new(pert_seed);
         let mut prev_freqs = pool.split_frequencies_range(0..reps);
 
         for wave in 1..=max_waves {
@@ -1182,7 +1185,7 @@ mod tests {
         let b = [Block::new("JC69", strong.patterns(0))];
         let mut t = b[0].data.start();
         sweep(&mut t, &b);
-        let res = ufboot(&t, &b, &[], 500);
+        let res = ufboot(&t, &b, &[], 500, None);
         assert_eq!(res.boot_trees.len(), 500);
         assert!(res.pool_size >= 3);
         assert!(res.corr >= 0.90, "expected corr >= 0.90, got {}", res.corr);
@@ -1197,7 +1200,7 @@ mod tests {
         let flat = Alignment::parse(">a\nAAAA\n>b\nAAAA\n>c\nAAAA\n>d\nAAAA\n").unwrap();
         let bf = [Block::new("JC69", flat.patterns(0))];
         let tf = bf[0].data.start();
-        let res_flat = ufboot(&tf, &bf, &[], 1000);
+        let res_flat = ufboot(&tf, &bf, &[], 1000, None);
         assert_eq!(res_flat.pool_size, 3);
         for (split, &val) in &res_flat.support {
             assert!(

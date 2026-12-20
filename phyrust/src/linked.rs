@@ -3092,15 +3092,29 @@ fn search_record(
     finalists: &mut Vec<(Tree, Vec<Block>, f64)>,
 ) -> Result<(Tree, Vec<Block>, Vec<f64>), String> {
     let input = blocks(a, parts, rep);
+    let user_start = if rep == 0 {
+        if let Some(ref tree_path) = args.tree {
+            let text = fs::read_to_string(tree_path)
+                .map_err(|e| format!("failed to read --tree '{tree_path}': {e}"))?;
+            Some(Tree::from_newick(&text, &a.names)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let joined = Patterns {
         columns: input.iter().flat_map(|b| b.data.columns.clone()).collect(),
         n: a.names.len(),
     };
-    let nj = joined.start_states(input[0].pi.len());
+    let base_tree = user_start.unwrap_or_else(|| joined.start_states(input[0].pi.len()));
+    let seed_mix = args.seed.map_or(rep, |s| s ^ rep.rotate_left(13));
     let starts = if args.search == "SPR" && input.iter().all(|block| block.pi.len() == 20) {
-        protein_starts(nj, args.starts, rep)
+        protein_starts(base_tree, args.starts, seed_mix)
+    } else if let Some(s) = args.seed {
+        base_tree.starts_seeded(args.starts, s ^ rep)
     } else {
-        nj.starts(args.starts)
+        base_tree.starts(args.starts)
     };
     drop(joined);
     // Bound concurrently resident profile arrays. Use the existing Rayon
@@ -4050,21 +4064,61 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         && !partitioned
         && !parts[0].model.contains("+R")
         && args.starts == 1
+        && args.tree.is_none()
+        && !args.evaluate
         && reused.is_none();
-    let (mut tree, b, scores) =
-        if let Some(fit) = reused.filter(|_| !args.guided && args.starts == 1) {
-            fit
-        } else if fast_single_dna {
-            let (t, m, score, sc) =
-                crate::ml::search(&data, &parts[0].model, args.starts, args.search == "SPR");
-            if !score.is_finite() {
-                return Err("non-finite likelihood".into());
+    let (mut tree, b, scores) = if args.evaluate {
+        let tree_path = args.tree.as_deref().ok_or("--evaluate requires --tree")?;
+        let text = fs::read_to_string(tree_path)
+            .map_err(|e| format!("failed to read --tree '{tree_path}': {e}"))?;
+        let mut t = Tree::from_newick(&text, &a.names)?;
+        let mut blk = blocks(&a, &parts, 0);
+        let mut prev = f64::NEG_INFINITY;
+        for _ in 0..8 {
+            sweep(&mut t, &blk);
+            for x in blk.iter_mut() {
+                x.update(&t);
             }
-            let blk = Block::from_dna_model(&parts[0].model, data.clone(), &m);
-            (t, vec![blk], sc)
+            if args.proportional && blk.len() > 1 {
+                optimize_part_rates(&mut t, &mut blk);
+            }
+            let cur: f64 = blk.iter().map(|x| x.score(&t)).sum();
+            if cur.is_finite() && (cur - prev).abs() < 1e-6 {
+                break;
+            }
+            prev = cur;
+        }
+        sweep(&mut t, &blk);
+        refine_rates(&mut t, &mut blk);
+        let final_s: f64 = blk.iter().map(|x| x.score(&t)).sum();
+        if !final_s.is_finite() {
+            return Err("non-finite likelihood on fixed --tree".into());
+        }
+        (t, blk, vec![final_s])
+    } else if let Some(fit) =
+        reused.filter(|_| !args.guided && args.starts == 1 && args.tree.is_none())
+    {
+        fit
+    } else if fast_single_dna {
+        let (t, m, score, sc) = if let Some(seed) = args.seed {
+            crate::ml::search_seeded(
+                &data,
+                &parts[0].model,
+                args.starts,
+                args.search == "SPR",
+                seed,
+            )
         } else {
-            search_record(&a, &parts, args, 0, &mut ensemble, &mut finalists)?
+            crate::ml::search(&data, &parts[0].model, args.starts, args.search == "SPR")
         };
+        if !score.is_finite() {
+            return Err("non-finite likelihood".into());
+        }
+        let blk = Block::from_dna_model(&parts[0].model, data.clone(), &m);
+        (t, vec![blk], sc)
+    } else {
+        search_record(&a, &parts, args, 0, &mut ensemble, &mut finalists)?
+    };
     let mut support_counts = Supports::new();
     let mut boot_trees = Vec::new();
     let mut trees = String::new();
@@ -4107,25 +4161,41 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     let tree_newick = match args.support.as_str() {
-        "ufb" => {
+        "ufb" | "sh-alrt+ufb" => {
             let ufb_reps = if args.bootstrap > 0 {
                 args.bootstrap
             } else {
                 1000
             };
             effective_bootstrap = ufb_reps;
-            let ufb = support::ufboot(&tree, &b, &finalists, ufb_reps);
-            tree = ufb.tree;
+            let ufb = support::ufboot(&tree, &b, &finalists, ufb_reps, args.seed);
+            if !args.evaluate {
+                tree = ufb.tree;
+            }
             for bt in &ufb.boot_trees {
                 writeln!(trees, "{}", bt.newick(&a.names, &Supports::new(), 0))?;
             }
             ufb_meta = Some((ufb.pool_size, ufb.rounds, ufb.corr));
-            let labels: BTreeMap<_, _> = ufb
-                .support
-                .into_iter()
-                .map(|(s, v)| (s, format!("{v:.1}")))
-                .collect();
-            tree.newick_labeled(&a.names, &labels)
+            if args.support == "sh-alrt+ufb" {
+                let sh = support::sh_alrt(&tree, &b, 1000);
+                let labels: BTreeMap<_, _> = tree
+                    .splits()
+                    .into_iter()
+                    .map(|s| {
+                        let sh_v = sh.get(&s).copied().unwrap_or(0.0);
+                        let u_v = ufb.support.get(&s).copied().unwrap_or(0.0);
+                        (s, format!("{sh_v:.1}/{u_v:.1}"))
+                    })
+                    .collect();
+                tree.newick_labeled(&a.names, &labels)
+            } else {
+                let labels: BTreeMap<_, _> = ufb
+                    .support
+                    .into_iter()
+                    .map(|(s, v)| (s, format!("{v:.1}")))
+                    .collect();
+                tree.newick_labeled(&a.names, &labels)
+            }
         }
         "tbe" => {
             let labels: BTreeMap<_, _> = support::tbe(&tree, &boot_trees)
@@ -4172,6 +4242,12 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
             stats,
             "ufboot_trees={pool_size}\nufboot_rounds={rounds}\nufboot_corr={corr:.4}"
         )?;
+    }
+    if let Some(seed) = args.seed {
+        writeln!(stats, "seed={seed}")?;
+    }
+    if args.evaluate {
+        writeln!(stats, "evaluated_tree=true")?;
     }
     stats.push_str(&report);
     let k = parameter_count(tree.n, &parts, args.proportional);
@@ -4228,7 +4304,26 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     if args.guided {
         ensemble.write(&prefix, &a.names, &mut stats, args.starts)?;
     }
-    if finalists.len() >= 2 {
+    if let Some(ref test_path) = args.test_trees {
+        let text = fs::read_to_string(test_path)
+            .map_err(|e| format!("failed to read --test-trees '{test_path}': {e}"))?;
+        let user_trees = Tree::parse_newick_set(&text, &a.names)?;
+        if user_trees.len() < 2 {
+            return Err("--test-trees requires at least 2 Newick trees".into());
+        }
+        let fit_one = |mut t: Tree| -> (Tree, Vec<Block>, f64) {
+            sweep(&mut t, &b);
+            let s: f64 = b.iter().map(|x| x.score(&t)).sum();
+            (t, b.clone(), s)
+        };
+        let evaluated: Vec<(Tree, Vec<Block>, f64)> = if rayon::current_num_threads() > 1 {
+            user_trees.into_par_iter().map(fit_one).collect()
+        } else {
+            user_trees.into_iter().map(fit_one).collect()
+        };
+        writeln!(stats, "tested_trees={}", evaluated.len())?;
+        diagnostics::write_topology_tests(&format!("{prefix}.tests.tsv"), &evaluated, 10_000)?;
+    } else if finalists.len() >= 2 {
         diagnostics::write_topology_tests(&format!("{prefix}.tests.tsv"), &finalists, 10_000)?;
     }
     if !trees.is_empty() {
@@ -5400,6 +5495,10 @@ fn auto_full_selects_extended_models_on_guide_tree() {
         threads: 1,
         bootstrap: 0,
         support: "bootstrap".into(),
+        seed: None,
+        tree: None,
+        evaluate: false,
+        test_trees: None,
         proportional: false,
         merge_partitions: false,
         scfl: false,
@@ -5532,6 +5631,10 @@ fn greedy_partition_merge_combines_identical_and_separates_divergent() {
         threads: 1,
         bootstrap: 0,
         support: "bootstrap".into(),
+        seed: None,
+        tree: None,
+        evaluate: false,
+        test_trees: None,
         proportional: true,
         merge_partitions: true,
         scfl: false,
