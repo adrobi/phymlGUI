@@ -8,10 +8,11 @@ from ..launchers import Native
 from ..utils import exe_name
 from .base import Engine, EngineOutputs, Issue, param_text, positive_int
 
-_RATE_SUFFIXES = ('', '+G4', '+I', '+I+G4', '+R2', '+R3', '+R4')
+_RATE_SUFFIXES = ('', '+G4', '+I', '+I+G4', '+R2', '+R3', '+R4', '+I+R2', '+I+R3', '+I+R4')
 _UNREST_SUFFIXES = ('', '+G4', '+I', '+I+G4')
-_AA_BASES = ('LG', 'WAG', 'POISSON', 'LGWAG', 'JTT', 'VT', 'MTREV', 'CPREV', 'Q.PFAM')
-_NT_BASES = ('JC69', 'K80', 'HKY85', 'GTR', 'F81', 'TN93')
+_AA_BASES = ('LG', 'WAG', 'POISSON', 'LGWAG', 'JTT', 'VT', 'MTREV', 'CPREV', 'Q.PFAM', 'CUSTOM')
+_NT_BASES = ('JC69', 'K80', 'F81', 'HKY85', 'K81', 'K81UF', 'TN93', 'TIM2', 'TIM3', 'TVM', 'SYM', 'GTR')
+_NT_EMP_BASES = ('F81', 'HKY85', 'K81UF', 'TN93', 'TIM2', 'TIM3', 'TVM', 'GTR')
 
 
 class PhyRust(Engine):
@@ -34,7 +35,7 @@ class PhyRust(Engine):
         if datatype != 'nt':
             return []
         standard = [base + freq + suffix for base in _NT_BASES
-                    for freq in (('', '+FO') if base in ('F81', 'HKY85', 'TN93', 'GTR') else ('',))
+                    for freq in (('', '+FO') if base in _NT_EMP_BASES else ('',))
                     for suffix in _RATE_SUFFIXES]
         unrest = ['UNREST' + suffix for suffix in _UNREST_SUFFIXES]
         return standard + unrest + auto
@@ -53,18 +54,31 @@ class PhyRust(Engine):
             issues.append(Issue('error', 'invalid_option', ('model',)))
         if model == 'PARTITIONED' and not os.path.isfile(param_text(params, 'phyrust_partitions')):
             issues.append(Issue('error', 'phyrust_missing_parts'))
+        if model.split('+', 1)[0] == 'CUSTOM' and not os.path.isfile(param_text(params, 'phyrust_matrix')):
+            issues.append(Issue('error', 'phyrust_missing_matrix'))
+        tree_file = param_text(params, 'phyrust_tree')
+        if params.get('phyrust_evaluate') and not os.path.isfile(tree_file):
+            issues.append(Issue('error', 'phyrust_missing_tree'))
+        elif tree_file and not os.path.isfile(tree_file):
+            issues.append(Issue('error', 'phyrust_missing_tree'))
+        test_trees = param_text(params, 'phyrust_test_trees')
+        if test_trees and not os.path.isfile(test_trees):
+            issues.append(Issue('error', 'phyrust_missing_tree'))
+        seed_text = param_text(params, 'phyrust_seed')
+        if seed_text and (len(seed_text) > 18 or not seed_text.isdigit()):
+            issues.append(Issue('error', 'invalid_option', ('phyrust_seed',)))
         method = param_text(params, 'support_method', '0')
-        if method not in ('bootstrap', 'tbe', 'ufb', 'sh-alrt', 'abayes', '0'):
+        if method not in ('bootstrap', 'tbe', 'ufb', 'sh-alrt', 'sh-alrt+ufb', 'abayes', '0'):
             issues.append(Issue('error', 'invalid_support'))
-        elif model.startswith('UNREST') and method in ('tbe', 'ufb', 'sh-alrt', 'abayes'):
+        elif model.startswith('UNREST') and method in ('tbe', 'ufb', 'sh-alrt', 'sh-alrt+ufb', 'abayes'):
             issues.append(Issue('error', 'invalid_support'))
         search = param_text(params, 'phyrust_search', 'NNI')
         guided_ok = datatype == 'aa' and not model.startswith('AUTO-') and model != 'PARTITIONED'
         if search not in ('NNI', 'SPR') and not (search == 'GUIDED' and guided_ok):
             issues.append(Issue('error', 'invalid_option', ('phyrust_search',)))
         fields = [('mpi_np', '1', 1024), ('phyrust_starts', '1', 16)]
-        if method in ('bootstrap', 'tbe', 'ufb'):
-            fields.append(('bootstrap_replicates', '1000' if method == 'ufb' else '100', 100000))
+        if method in ('bootstrap', 'tbe', 'ufb', 'sh-alrt+ufb'):
+            fields.append(('bootstrap_replicates', '1000' if method in ('ufb', 'sh-alrt+ufb') else '100', 100000))
         for key, default, limit in fields:
             value = param_text(params, key, default)
             if len(value) > 10 or not positive_int(value) or int(value) > limit:
@@ -102,14 +116,29 @@ class PhyRust(Engine):
             cmd.append('--scfl')
         if params.get('phyrust_asr'):
             cmd.append('--asr')
+        if param_text(params, 'model', '').split('+', 1)[0] == 'CUSTOM':
+            mat_path = param_text(params, 'phyrust_matrix')
+            if mat_path:
+                cmd.extend(['--matrix', os.path.abspath(mat_path)])
+        seed_text = param_text(params, 'phyrust_seed')
+        if seed_text:
+            cmd.extend(['--seed', seed_text])
+        tree_file = param_text(params, 'phyrust_tree')
+        if tree_file:
+            cmd.extend(['--tree', os.path.abspath(tree_file)])
+            if params.get('phyrust_evaluate'):
+                cmd.append('--evaluate')
+        test_trees = param_text(params, 'phyrust_test_trees')
+        if test_trees:
+            cmd.extend(['--test-trees', os.path.abspath(test_trees)])
         method = param_text(params, 'support_method', '0')
         if method == 'bootstrap':
             cmd.extend(['--bootstrap', param_text(params, 'bootstrap_replicates', '100')])
         elif method == 'tbe':
             cmd.extend(['--support', 'tbe',
                         '--bootstrap', param_text(params, 'bootstrap_replicates', '100')])
-        elif method == 'ufb':
-            cmd.extend(['--support', 'ufb',
+        elif method in ('ufb', 'sh-alrt+ufb'):
+            cmd.extend(['--support', method,
                         '--bootstrap', param_text(params, 'bootstrap_replicates', '1000')])
         elif method in ('sh-alrt', 'abayes'):
             cmd.extend(['--support', method])

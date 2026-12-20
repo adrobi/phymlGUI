@@ -132,6 +132,47 @@ class ParamsPanel(QWidget):
         self.pr_asr = QCheckBox(_t('phyrust_asr'))
         self.pr_asr.toggled.connect(self._field_changed)
         pr_form.addRow(self.pr_asr)
+        self.pr_seed = QLineEdit()
+        self.pr_seed.setPlaceholderText(_t('phyrust_seed_ph'))
+        self.pr_seed.textChanged.connect(self._field_changed)
+        pr_form.addRow(_t('phyrust_seed'), self.pr_seed)
+        self.pr_matrix = QLineEdit()
+        self.pr_matrix.setPlaceholderText(_t('phyrust_matrix'))
+        self.pr_matrix.textChanged.connect(self._field_changed)
+        mat_btn = QPushButton('…')
+        mat_btn.clicked.connect(self._pick_matrix)
+        self.pr_matrix_row = QWidget()
+        mat_lay = QHBoxLayout(self.pr_matrix_row)
+        mat_lay.setContentsMargins(0, 0, 0, 0)
+        mat_lay.addWidget(self.pr_matrix)
+        mat_lay.addWidget(mat_btn)
+        pr_form.addRow(self.pr_matrix_row)
+        self.pr_matrix_row.hide()
+        self.pr_tree = QLineEdit()
+        self.pr_tree.setPlaceholderText(_t('phyrust_tree'))
+        self.pr_tree.textChanged.connect(self._field_changed)
+        tree_btn = QPushButton('…')
+        tree_btn.clicked.connect(self._pick_tree)
+        self.pr_tree_row = QWidget()
+        tr_lay = QHBoxLayout(self.pr_tree_row)
+        tr_lay.setContentsMargins(0, 0, 0, 0)
+        tr_lay.addWidget(self.pr_tree)
+        tr_lay.addWidget(tree_btn)
+        pr_form.addRow(self.pr_tree_row)
+        self.pr_evaluate = QCheckBox(_t('phyrust_evaluate'))
+        self.pr_evaluate.toggled.connect(self._field_changed)
+        pr_form.addRow(self.pr_evaluate)
+        self.pr_test_trees = QLineEdit()
+        self.pr_test_trees.setPlaceholderText(_t('phyrust_test_trees'))
+        self.pr_test_trees.textChanged.connect(self._field_changed)
+        tt_btn = QPushButton('…')
+        tt_btn.clicked.connect(self._pick_test_trees)
+        self.pr_test_trees_row = QWidget()
+        tt_lay = QHBoxLayout(self.pr_test_trees_row)
+        tt_lay.setContentsMargins(0, 0, 0, 0)
+        tt_lay.addWidget(self.pr_test_trees)
+        tt_lay.addWidget(tt_btn)
+        pr_form.addRow(self.pr_test_trees_row)
         self.cb_model.currentIndexChanged.connect(self._toggle_phyrust_partition_controls)
         self.pr_box.hide()
         pv.addWidget(self.pr_box)
@@ -204,6 +245,7 @@ class ParamsPanel(QWidget):
                 self.cb_support_method.addItem('SH-aLRT (1000) + UFBoot', 'both')
             elif engine.key == 'phyrust':
                 self.cb_support_method.addItem(_t('supp_ufb'), 'ufb')
+                self.cb_support_method.addItem(_t('supp_shalrt_ufb'), 'sh-alrt+ufb')
                 self.cb_support_method.addItem(_t('supp_tbe'), 'tbe')
                 self.cb_support_method.addItem('SH-aLRT (1000)', 'sh-alrt')
                 self.cb_support_method.addItem(_t('supp_abayes'), 'abayes')
@@ -232,6 +274,15 @@ class ParamsPanel(QWidget):
                 p['phyrust_proportional'] = self.pr_proportional.isChecked()
                 p['phyrust_merge'] = self.pr_merge.isChecked()
                 p['phyrust_gcf'] = self.pr_gcf.isChecked()
+            if p['model'].split('+', 1)[0] == 'CUSTOM':
+                p['phyrust_matrix'] = self.pr_matrix.text().strip()
+            if self.pr_seed.text().strip():
+                p['phyrust_seed'] = self.pr_seed.text().strip()
+            if self.pr_tree.text().strip():
+                p['phyrust_tree'] = self.pr_tree.text().strip()
+                p['phyrust_evaluate'] = self.pr_evaluate.isChecked()
+            if self.pr_test_trees.text().strip():
+                p['phyrust_test_trees'] = self.pr_test_trees.text().strip()
             p.update(phyrust_search=self.pr_search.currentData(),
                      phyrust_starts=self.pr_starts.currentData(),
                      phyrust_scfl=self.pr_scfl.isChecked(),
@@ -266,6 +317,16 @@ class ParamsPanel(QWidget):
                 self.pr_scfl.setChecked(bool(params['phyrust_scfl']))
             if 'phyrust_asr' in params:
                 self.pr_asr.setChecked(bool(params['phyrust_asr']))
+            if 'phyrust_seed' in params:
+                self.pr_seed.setText(str(params.get('phyrust_seed', '')))
+            if 'phyrust_matrix' in params or str(params.get('model', '')).startswith('CUSTOM'):
+                self.pr_matrix.setText(str(params.get('phyrust_matrix', '')))
+            if 'phyrust_tree' in params:
+                self.pr_tree.setText(str(params.get('phyrust_tree', '')))
+            if 'phyrust_evaluate' in params:
+                self.pr_evaluate.setChecked(bool(params['phyrust_evaluate']))
+            if 'phyrust_test_trees' in params:
+                self.pr_test_trees.setText(str(params.get('phyrust_test_trees', '')))
             for key, combo in [('phyrust_starts', self.pr_starts), ('phyrust_search', self.pr_search)]:
                 if key in params:
                     set_combo_by_data(combo, str(params[key]))
@@ -287,11 +348,13 @@ class ParamsPanel(QWidget):
     # ---------- internals ----------
 
     def _toggle_phyrust_partition_controls(self):
-        is_part = self.cb_model.currentData() == 'PARTITIONED'
+        model = str(self.cb_model.currentData() or '')
+        is_part = model == 'PARTITIONED'
         self.pr_row.setVisible(is_part)
         self.pr_proportional.setVisible(is_part)
         self.pr_merge.setVisible(is_part)
         self.pr_gcf.setVisible(is_part)
+        self.pr_matrix_row.setVisible(model.split('+', 1)[0] == 'CUSTOM')
 
     def _guided_available(self):
         model = self.cb_model.currentData()
@@ -308,6 +371,21 @@ class ParamsPanel(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, _t('phyrust_parts'), self.pr_file.text())
         if path:
             self.pr_file.setText(path)
+
+    def _pick_matrix(self):
+        path, _ = QFileDialog.getOpenFileName(self, _t('phyrust_matrix'), self.pr_matrix.text())
+        if path:
+            self.pr_matrix.setText(path)
+
+    def _pick_tree(self):
+        path, _ = QFileDialog.getOpenFileName(self, _t('phyrust_tree'), self.pr_tree.text())
+        if path:
+            self.pr_tree.setText(path)
+
+    def _pick_test_trees(self):
+        path, _ = QFileDialog.getOpenFileName(self, _t('phyrust_test_trees'), self.pr_test_trees.text())
+        if path:
+            self.pr_test_trees.setText(path)
 
     def _edit_partitions(self):
         from phyml_ui.partition_dialog import PartitionDialog
@@ -336,7 +414,7 @@ class ParamsPanel(QWidget):
         self._field_changed()
 
     def _toggle_bootstrap_input(self):
-        is_bootstrap = self.cb_support_method.currentData() in ("bootstrap", "both", "tbe", "ufb")
+        is_bootstrap = self.cb_support_method.currentData() in ("bootstrap", "both", "tbe", "ufb", "sh-alrt+ufb")
         self.le_bootstrap_replicates.setEnabled(is_bootstrap)
         self.rx['raxml_metric'].setEnabled(is_bootstrap)
         self.rx['raxml_count'].setEnabled(self.rx['raxml_start'].currentData() != 'auto')

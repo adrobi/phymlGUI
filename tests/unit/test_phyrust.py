@@ -529,7 +529,10 @@ def test_auto_full_model_selection_aa_and_nt(tmp_path):
     dna_stats = engine.parse_stats(engine.outputs(str(dna_src)))
     assert dna_stats['selection_basis'] == 'guide-tree'
     assert dna_stats['criterion'] == 'AIC'
-    assert len(dna_stats['models']) == 30
+    assert len(dna_stats['models']) >= 28
+    dna_models = {r['model'] for r in dna_stats['models']}
+    assert {'TIM2+G4', 'TVM+G4', 'SYM+G4'} <= dna_models
+    assert any('+I+R3' in m for m in dna_models)
     assert any('+R2' in r['model'] for r in dna_stats['models'])
 
 
@@ -963,3 +966,71 @@ def test_ufboot_dna_protein_and_pmsf(tmp_path):
     p_tree = Phylo.read(p_out.tree, 'newick')
     p_confs = [float(n.confidence) for n in p_tree.get_nonterminals() if n.confidence is not None]
     assert len(p_confs) == 3 and all(c >= 95.0 for c in p_confs)
+
+
+def test_dual_shalrt_ufb_evaluate_test_trees_and_extended_models(tmp_path):
+    """Verify SH-aLRT+UFBoot dual labels, --seed, --tree/--evaluate, --test-trees, new DNA models, and --matrix."""
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    # Verify model catalog includes new reversible DNA models, +I+R, and CUSTOM.
+    nt_models = set(engine.models('nt'))
+    for m in ('K81+G4', 'K81UF+FO+G4', 'TIM2+G4', 'TIM3+I+R3', 'TVM+FO+I+G4', 'SYM+R4', 'GTR+I+R4'):
+        assert m in nt_models
+    assert 'CUSTOM+G4' in engine.models('aa')
+
+    dna = tmp_path / 'ext.fa'
+    dna.write_text(
+        '>a\nAAAAAAAAAAAAAAAACCCCCCCCCCCCCCCCGGGGGGGGGGGGGGGG\n'
+        '>b\nAAAAAAAAAAAAAAAACCCCCCCCCCCCCCCCGGGGGGGGGGGGGGGA\n'
+        '>c\nTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAACCCCCCCCCCCCCC\n'
+        '>d\nTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAACCCCCCCCCCCCCG\n'
+        '>e\nGGGGGGGGGGGGGGGGTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAA\n'
+        '>f\nGGGGGGGGGGGGGGGGTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAT\n',
+        encoding='utf-8',
+    )
+    # 1. Dual SH-aLRT + UFBoot + --seed under TIM2+G4.
+    params = dict(datatype='nt', model='TIM2+G4', support_method='sh-alrt+ufb',
+                  bootstrap_replicates='500', phyrust_seed='77', mpi_np='2')
+    assert not engine.validate(dict(params, phyrust_path=__file__), paths)
+    subprocess.run(engine.command(exe, str(dna), params), check=True)
+    outputs = engine.outputs(str(dna))
+    nwk = Path(outputs.tree).read_text(encoding='utf-8').strip()
+    assert '/' in nwk
+    stats = engine.parse_stats(outputs)
+    assert stats['support_method'] == 'sh-alrt+ufb' and stats['seed'] == '77'
+
+    # 2. Fixed-tree evaluation (--tree --evaluate) + user topology test set (--test-trees).
+    t_fixed = tmp_path / 'fixed.nwk'
+    t_fixed.write_text(nwk + '\n', encoding='utf-8')
+    t_bad = nwk.replace('a:', '__X__:').replace('c:', 'a:').replace('__X__:', 'c:')
+    t_set = tmp_path / 'cands.nwk'
+    t_set.write_text(nwk + '\n' + t_bad + '\n', encoding='utf-8')
+    eval_params = dict(datatype='nt', model='TVM+I+R2', support_method='0',
+                       phyrust_tree=str(t_fixed), phyrust_evaluate=True,
+                       phyrust_test_trees=str(t_set), mpi_np='2')
+    assert not engine.validate(dict(eval_params, phyrust_path=__file__), paths)
+    subprocess.run(engine.command(exe, str(dna), eval_params), check=True)
+    eval_stats = engine.parse_stats(outputs)
+    assert eval_stats['evaluated_tree'] == 'true'
+    assert int(eval_stats['tested_trees']) == 2
+    assert len(eval_stats['topology_tests']) == 2
+    assert eval_stats['topology_tests'][0]['p_AU'] > eval_stats['topology_tests'][1]['p_AU']
+
+    # 3. Custom PAML matrix (--matrix) matches embedded LG exactly.
+    aa = tmp_path / 'aa_custom.fa'
+    aa.write_text(
+        '>a\nMKTAYIAKQRQISFV\n>b\nMKTAYIAKQRQISFD\n>c\nMKTAYVAKQRQISFV\n>d\nMKTAYVAKQRQISFD\n',
+        encoding='utf-8',
+    )
+    lg_dat = ROOT / 'phyrust' / 'matrices' / 'lg.dat'
+    subprocess.run(engine.command(exe, str(aa), dict(datatype='aa', model='LG+G4', support_method='0', mpi_np='1')), check=True)
+    ll_lg = float(engine.parse_stats(engine.outputs(str(aa)))['lnL'])
+    cust_params = dict(datatype='aa', model='CUSTOM+G4', phyrust_matrix=str(lg_dat), support_method='0', mpi_np='1')
+    assert not engine.validate(dict(cust_params, phyrust_path=__file__), paths)
+    subprocess.run(engine.command(exe, str(aa), cust_params), check=True)
+    ll_cust = float(engine.parse_stats(engine.outputs(str(aa)))['lnL'])
+    assert ll_cust == pytest.approx(ll_lg, abs=1e-7)

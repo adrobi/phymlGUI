@@ -205,6 +205,10 @@ class ResultsPanel(QTabWidget):
             if last.stats.get('ufboot_trees'):
                 fields.extend([('phyrust_ufb_trees', 'ufboot_trees'),
                                ('phyrust_ufb_corr', 'ufboot_corr')])
+            if last.stats.get('evaluated_tree') == 'true':
+                fields.append(('phyrust_evaluated', 'evaluated_tree'))
+            if last.stats.get('tested_trees'):
+                fields.append(('phyrust_tested_trees', 'tested_trees'))
             if last.stats.get('pinv'):
                 fields.append(('stats_field_pinv', 'pinv'))
             if last.stats.get('freerate'):

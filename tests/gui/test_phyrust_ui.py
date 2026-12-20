@@ -376,9 +376,25 @@ def test_ufboot_and_fo_models_in_gui(window):
 
     fake = FileResult(
         file='demo.fa', status='ok', tree='',
-        stats={'ufboot_trees': '240', 'ufboot_corr': '0.9992'},
+        stats={'ufboot_trees': '240', 'ufboot_corr': '0.9992',
+               'evaluated_tree': 'true', 'tested_trees': '4'},
     )
     window.result_tabs.show_stats(fake)
     vals = [window.result_tabs.stats_table.item(i, 1).text()
             for i in range(window.result_tabs.stats_table.rowCount())]
-    assert '240' in vals and '0.9992' in vals
+    assert '240' in vals and '0.9992' in vals and '4' in vals
+
+    # Dual SH-aLRT+UFBoot, seed, custom matrix, fixed tree, and test trees in ParamsPanel.
+    window.params.set_params(dict(
+        datatype='nt', model='TIM2+I+R3', support_method='sh-alrt+ufb',
+        bootstrap_replicates='1000', phyrust_seed='42',
+        phyrust_tree='/tmp/user.nwk', phyrust_evaluate=True,
+        phyrust_test_trees='/tmp/cands.nwk',
+    ))
+    cfg2 = window.params.params()
+    assert cfg2['model'] == 'TIM2+I+R3' and cfg2['support_method'] == 'sh-alrt+ufb'
+    assert cfg2['phyrust_seed'] == '42' and cfg2['phyrust_evaluate'] is True
+    assert window.params.le_bootstrap_replicates.isEnabled()
+    window.params.set_params(dict(datatype='aa', model='CUSTOM+G4', phyrust_matrix='/tmp/q.dat'))
+    assert not window.params.pr_matrix_row.isHidden()
+    assert window.params.params()['phyrust_matrix'] == '/tmp/q.dat'
