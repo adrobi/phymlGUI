@@ -168,8 +168,10 @@ class ResultsPanel(QTabWidget):
                        last.stats.get('composition', []) if last else [], 'comp_tab')
         self._sync_tab(self.tests_tab, self.topology_tests,
                        last.stats.get('topology_tests', []) if last else [], 'tests_tab')
-        self._sync_tab(self.roots_tab, self.roots,
-                       last.stats.get('roots', []) if last else [], 'roots_tab')
+        roots = last.stats.get('roots', []) if last else []
+        self._sync_tab(self.roots_tab, self.roots, roots, 'roots_tab')
+        if roots:
+            self.roots.sortItems(self.roots.keys.index('deltaL'))
         criterion = last.stats.get('criterion') if last else None
         tab_name = 'PhyRust · ' + criterion if criterion else 'ModelFinder'
         if last and last.stats.get('selection_basis') == 'full-search':

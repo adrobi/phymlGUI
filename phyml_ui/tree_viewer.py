@@ -928,8 +928,8 @@ class TreeViewerWidget(QWidget):
         if highlight_comp:
             notes.append(_t('comp_legend'))
         if notes:
-            title += '\n' + ' · '.join(notes)
-        self.ax.set_title(title, fontsize=10, pad=10, color=text)
+            title += '\n' + '\n'.join(notes)
+        self.ax.set_title(title, fontsize=9 if notes else 10, pad=8, color=text)
         self.figure.tight_layout()
         self.canvas.draw_idle()
 
