@@ -184,3 +184,217 @@ def test_phase3_models_and_diagnostic_tabs(window):
     assert rp.indexOf(rp.composition_tab) < 0
     assert rp.indexOf(rp.tests_tab) < 0
     assert rp.indexOf(rp.roots_tab) < 0
+
+
+def test_auto_full_ui_roundtrip_and_guide_tree_tab_title(window):
+    from phyml_core.runner import FileResult
+    window.engine_setting = 'phyrust'
+    window.update_models()
+    for datatype in ('nt', 'aa'):
+        for model in ('AUTO-FULL', 'AUTO-FULL-AIC', 'AUTO-FULL-AICc'):
+            window.params.set_params(dict(datatype=datatype, model=model))
+            assert window.get_current_config()['model'] == model
+
+    rp = window.result_tabs
+    fake = FileResult(
+        file='primates.fa',
+        status='ok',
+        tree='(a:0.1,b:0.1,(c:0.2,d:0.2):0.05);',
+        stats={
+            'model': 'MTREV+R3', 'taxa': '7', 'lnL': '-14561.96', 'time': '1.2 seconds',
+            'criterion': 'BIC', 'selection_basis': 'guide-tree',
+            'models': [
+                dict(model='MTREV+R3', lnL=-14561.96, k=15, AIC=29153.9, BIC=29245.6, dBIC=0.0, wBIC=1.0),
+                dict(model='LG+G4', lnL=-15447.16, k=12, AIC=30918.3, BIC=30991.7, dBIC=1746.1, wBIC=0.0),
+            ],
+        },
+    )
+    rp.show_stats(fake)
+    tab_text = rp.tabText(rp.indexOf(rp.models))
+    assert 'PhyRust' in tab_text and 'BIC' in tab_text and 'ModelFinder' in tab_text
+    assert rp.models.rowCount() == 2
+
+
+def test_diagnostics_linked_to_tree_viewer(window):
+    from io import StringIO
+    from Bio import Phylo
+    from phyml_core.runner import FileResult
+
+    tv = window.tree_view
+    tree = Phylo.read(StringIO('((A:0.1,B:0.1):0.05,(C:0.2,D:0.2):0.05);'), 'newick')
+    tv.load_tree_object(tree, 'diag_test')
+
+    # 1. sCF vs sCF_L metric switch updates conflict overlay colors.
+    rows = [dict(edge=2, length='0.05', sCF=75.0, sDF1=15.0, sDF2=10.0,
+                 sCF_L=30.0, sDF1_L=55.0, sDF2_L=15.0,
+                 used=1, sampled=1, decisive=10, A='A', B='B', C='C', D='D')]
+    tv.set_conflicts(rows)
+    assert not tv.signal_metric_combo.isHidden()
+    assert not tv.conflicts  # sCF=75% -> no conflict under parsimony sCF
+    tv.signal_metric_combo.setCurrentIndex(1)  # switch to sCF_L (30% vs 55% -> red conflict!)
+    assert len(tv.conflicts) == 1 and '#d44840' in tv.conflicts.values()
+
+    # 2. Composition test highlights failed taxa in bold red.
+    tv.set_composition([
+        dict(taxon='A', sites=100, chi2=1.0, df=3, p_value=0.80, status='passed'),
+        dict(taxon='D', sites=100, chi2=19.2, df=3, p_value=0.0002, status='failed'),
+    ])
+    assert tv.biased_taxa == {'D'}
+    assert not tv.comp_toggle.isHidden()
+
+    # 3. Clicking a candidate root edge in ML Rooting tab reroots the tree viewer.
+    fake = FileResult(
+        file='demo.fa', status='ok', tree='',
+        stats={'roots': [
+            dict(edge=0, lnL=-120.5, deltaL=0.0, root_prob=0.81, position=0.4,
+                 left_taxa='A', right_taxa='B,C,D'),
+        ]},
+    )
+    window.result_tabs.show_stats(fake)
+    window.result_tabs._emit_root_selected(0, 0)
+    assert tv._root_clade_targets == ('A',)
+    assert '0.810' in tv._root_note
+
+
+def test_alignment_dialog_trimming_controls(window, tmp_path, qtbot):
+    from phyml_ui.alignment_view import AlignmentDialog
+
+    fa = tmp_path / 'align.fa'
+    fa.write_text('>a\nAA-T\n>b\nAA-T\n>c\nCC-G\n>d\nCC-G\n', encoding='utf-8')
+    dlg = AlignmentDialog(str(fa), 'nt', window)
+    qtbot.addWidget(dlg)
+    assert dlg.trim_save_btn.isEnabled()
+    assert '3/4' in dlg.trim_summary_label.text()
+    dlg.trim_preview.setChecked(True)
+    assert dlg.grid.keep_mask == [True, True, False, True]
+    dlg.trim_mode.setCurrentIndex(1)  # smart-gap
+    assert dlg.trim_gap.isEnabled()
+    assert dlg.grid.keep_mask == [True, True, False, True]
+    dlg.trim_mode.setCurrentIndex(2)  # strict
+    assert not dlg.trim_gap.isEnabled()
+    assert dlg.grid.keep_mask == [True, True, False, True]
+
+
+def test_partition_merge_and_gcf_gui_controls(window, tmp_path):
+    from phyml_core.engines import ENGINES
+    from phyml_core.runner import FileResult
+
+    window.params.set_engine(ENGINES['phyrust'])
+    window.params.set_params(dict(
+        datatype='nt', model='PARTITIONED', phyrust_merge=True, phyrust_gcf=True,
+    ))
+    assert not window.params.pr_merge.isHidden()
+    assert not window.params.pr_gcf.isHidden()
+    p = window.params.params()
+    assert p['phyrust_merge'] is True
+    assert p['phyrust_gcf'] is True
+
+    # TreeViewer switches sCF <-> sCF_L <-> gCF cleanly and ResultsPanel reveals gCF columns.
+    nwk = tmp_path / 'gcf.nwk'
+    nwk.write_text('((A:0.1,B:0.1):0.2,(C:0.1,D:0.1):0.2);\n', encoding='utf-8')
+    tv = window.tree_view
+    tv.load_tree(str(nwk))
+    row = dict(
+        edge=1, length=0.2, sCF=75.0, sDF1=15.0, sDF2=10.0,
+        sCF_L=68.0, sDF1_L=20.0, sDF2_L=12.0,
+        gCF=25.0, gDF1=55.0, gDF2=20.0, gDFP=0.0, gN=4,
+        used=10, sampled=10, decisive=10, A='A', B='B', C='C', D='D',
+    )
+    tv.set_conflicts([row])
+    assert not tv.signal_metric_combo.isHidden()
+    assert tv.signal_metric_combo.count() == 3
+    gcf_idx = tv.signal_metric_combo.findData('gcf')
+    assert gcf_idx >= 0
+    tv.signal_metric_combo.setCurrentIndex(gcf_idx)
+    assert '#d44840' in tv.conflicts.values()
+
+    fake = FileResult(
+        file='demo.fa', status='ok', tree=str(nwk),
+        stats={'signals': [row], 'pmsf': 'true', 'merged_partitions': '2', 'gcf_loci': '4'},
+    )
+    window.result_tabs.show_stats(fake)
+    sig = window.result_tabs.signals
+    assert not sig.isColumnHidden(sig.keys.index('gCF'))
+    assert not sig.isColumnHidden(sig.keys.index('gN'))
+
+
+def test_partition_dialog_presets_and_validation(window, qtbot):
+    from phyml_ui.partition_dialog import (
+        PartitionDialog, expand_ranges, format_partition_rows,
+        parse_partition_text, validate_partition_rows,
+    )
+
+    assert expand_ranges('1-9\\3') == [1, 4, 7]
+    dlg = PartitionDialog('', 'nt', 90, window)
+    qtbot.addWidget(dlg)
+    dlg._preset_codons3()
+    rows = dlg.rows()
+    assert len(rows) == 3
+    assert rows[0][1:] == ('codon1', '1-90\\3')
+    assert rows[2][1:] == ('codon3', '3-90\\3')
+    ok, msg = validate_partition_rows(rows, 90)
+    assert ok and '90 sites' in msg
+    assert dlg.btn_save.isEnabled()
+
+    # Round-trip text serialization and overlap rejection.
+    text = format_partition_rows(rows)
+    assert parse_partition_text(text) == rows
+    ok_bad, err = validate_partition_rows([('JC69', 'a', '1-10'), ('JC69', 'b', '5-15')], 20)
+    assert not ok_bad and 'overlaps' in err
+
+    # Verify ASR checkbox and p_AU column in Topology tests tab.
+    from phyml_core.engines import ENGINES
+    from phyml_core.runner import FileResult
+    window.params.set_engine(ENGINES['phyrust'])
+    window.params.set_params(dict(datatype='nt', model='GTR+G4', phyrust_asr=True))
+    assert window.params.params()['phyrust_asr'] is True
+    fake = FileResult(
+        file='demo.fa', status='ok', tree='',
+        stats={
+            'asr_nodes': '3',
+            'topology_tests': [dict(rank=1, lnL=-100.0, deltaL=0.0, p_KH=0.9, p_SH=0.95, p_AU=0.97, c_ELW=0.92)],
+        },
+    )
+    window.result_tabs.show_stats(fake)
+    assert 'p_AU' in window.result_tabs.topology_tests.keys
+    assert window.result_tabs.topology_tests.rowCount() == 1
+
+
+def test_ufboot_and_fo_models_in_gui(window):
+    from phyml_core.engines import ENGINES
+    from phyml_core.runner import FileResult
+    window.params.set_engine(ENGINES['phyrust'])
+    window.params.set_params(dict(datatype='nt', model='GTR+FO+G4', support_method='ufb',
+                                  bootstrap_replicates='1000'))
+    cfg = window.params.params()
+    assert cfg['model'] == 'GTR+FO+G4'
+    assert cfg['support_method'] == 'ufb'
+    assert window.params.le_bootstrap_replicates.isEnabled()
+
+    window.params.set_params(dict(datatype='aa', model='LG+FO+G4', support_method='ufb'))
+    assert window.params.params()['model'] == 'LG+FO+G4'
+
+    fake = FileResult(
+        file='demo.fa', status='ok', tree='',
+        stats={'ufboot_trees': '240', 'ufboot_corr': '0.9992',
+               'evaluated_tree': 'true', 'tested_trees': '4'},
+    )
+    window.result_tabs.show_stats(fake)
+    vals = [window.result_tabs.stats_table.item(i, 1).text()
+            for i in range(window.result_tabs.stats_table.rowCount())]
+    assert '240' in vals and '0.9992' in vals and '4' in vals
+
+    # Dual SH-aLRT+UFBoot, seed, custom matrix, fixed tree, and test trees in ParamsPanel.
+    window.params.set_params(dict(
+        datatype='nt', model='TIM2+I+R3', support_method='sh-alrt+ufb',
+        bootstrap_replicates='1000', phyrust_seed='42',
+        phyrust_tree='/tmp/user.nwk', phyrust_evaluate=True,
+        phyrust_test_trees='/tmp/cands.nwk',
+    ))
+    cfg2 = window.params.params()
+    assert cfg2['model'] == 'TIM2+I+R3' and cfg2['support_method'] == 'sh-alrt+ufb'
+    assert cfg2['phyrust_seed'] == '42' and cfg2['phyrust_evaluate'] is True
+    assert window.params.le_bootstrap_replicates.isEnabled()
+    window.params.set_params(dict(datatype='aa', model='CUSTOM+G4', phyrust_matrix='/tmp/q.dat'))
+    assert not window.params.pr_matrix_row.isHidden()
+    assert window.params.params()['phyrust_matrix'] == '/tmp/q.dat'

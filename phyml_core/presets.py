@@ -10,7 +10,10 @@ PRESET_KEYS = ('datatype', 'model', 'support_method', 'bootstrap_replicates',
                'optimize', 'parsimony', 'engine')
 
 PHYRUST_KEYS = ('phyrust_search', 'phyrust_starts', 'phyrust_partitions',
-                'phyrust_proportional', 'phyrust_scfl')
+                'phyrust_proportional', 'phyrust_merge', 'phyrust_gcf',
+                'phyrust_scfl', 'phyrust_asr', 'phyrust_seed',
+                'phyrust_tree', 'phyrust_evaluate', 'phyrust_test_trees',
+                'phyrust_matrix')
 RAXML_KEYS = ('raxml_seed', 'raxml_start', 'raxml_count', 'raxml_metric', 'raxml_search')
 
 BUILTIN = {

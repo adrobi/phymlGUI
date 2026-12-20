@@ -198,6 +198,7 @@ class PhyMLApp(QWidget):
         self.tree_view = TreeViewerWidget()
         self.result_tabs = ResultsPanel()
         self.result_tabs.retry_clicked.connect(self._retry_failed)
+        self.result_tabs.root_selected.connect(self._apply_ml_root_candidate)
         self.result_tabs.summary_table.cellDoubleClicked.connect(self._open_summary_file)
         self._summary_files = []
         self._summary_params = {}
@@ -530,13 +531,21 @@ class PhyMLApp(QWidget):
             self._display_tree(entry.tree, self._summary_params)
         self.result_tabs.setCurrentIndex(1)
 
+    def _apply_ml_root_candidate(self, row):
+        if self.tree_view.reroot_on_candidate(row):
+            self.status.showMessage(self.tree_view._root_note, 5000)
+
     def _display_tree(self, tree, params):
         self.tree_view.load_tree(tree)
         entry = next((f for f in self._summary_files if f.tree == tree), None)
         if entry and entry.stats.get('signals'):
             self.tree_view.set_conflicts(entry.stats['signals'])
+        if entry and entry.stats.get('composition'):
+            self.tree_view.set_composition(entry.stats['composition'])
         support = params.get('support_method')
         if params.get('engine') == 'raxml' and params.get('raxml_metric') == 'tbe':
+            scale = 'fraction'
+        elif params.get('engine') == 'phyrust' and support == 'abayes':
             scale = 'fraction'
         elif params.get('engine') == 'phyml' and support in ('-2', '-4'):
             scale = 'fraction'

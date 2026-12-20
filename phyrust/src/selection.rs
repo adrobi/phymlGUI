@@ -19,13 +19,17 @@ impl Criteria {
             + match name.split('+').next().unwrap() {
                 "JC69" => 0,
                 "K80" => 1,
-                "HKY85" => 4,
+                "K81" => 2,
                 "F81" => 3,
-                "TN93" => 5,
+                "HKY85" => 4,
+                "K81UF" | "TN93" | "SYM" => 5,
+                "TIM2" | "TIM3" => 6,
+                "TVM" => 7,
                 "GTR" => 8,
                 _ => unreachable!(),
             }
-            + name.matches('+').count();
+            + usize::from(name.contains("+I"))
+            + usize::from(name.contains("+G4"));
         Self::from_count(k, sites, lnl)
     }
     pub fn from_count(k: usize, sites: usize, lnl: f64) -> Self {
@@ -67,6 +71,7 @@ pub fn fit(d: &Patterns, request: &str, starts: usize, spr: bool) -> Result<Fit,
         vec![request.to_owned()]
     };
     let evaluated: Vec<_> = if names.len() > 1 && rayon::current_num_threads() > 1 {
+        let _scope = crate::ml::DnaCacheScope::enter(names.len().min(rayon::current_num_threads()));
         names
             .into_par_iter()
             .map(|name| {

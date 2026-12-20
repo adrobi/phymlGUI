@@ -1,6 +1,7 @@
 mod data;
 mod linked;
 mod ml;
+mod pmsf;
 mod selection;
 mod signal;
 mod simd;
@@ -39,21 +40,48 @@ struct Args {
     threads: usize,
     #[arg(long, default_value_t = 0)]
     bootstrap: usize,
-    /// Branch support method: bootstrap (FBP), tbe, sh-alrt, abayes, or none.
-    #[arg(long, default_value="bootstrap", value_parser=["bootstrap","tbe","sh-alrt","abayes","none"])]
+    /// Branch support method: bootstrap (FBP), tbe, ufb (Ultrafast Bootstrap), sh-alrt, sh-alrt+ufb, abayes, or none.
+    #[arg(long, default_value="bootstrap", value_parser=["bootstrap","tbe","ufb","sh-alrt","sh-alrt+ufb","abayes","none"])]
     support: String,
+    /// Optional explicit PRNG seed for reproducible multi-start, SPR, bootstrap, and UFBoot runs.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// User-supplied Newick tree: used as starting tree for search, or kept fixed with --evaluate.
+    #[arg(long)]
+    tree: Option<String>,
+    /// Keep --tree topology fixed and optimize branch lengths, model parameters, and diagnostics only.
+    #[arg(long)]
+    evaluate: bool,
+    /// Evaluate a Newick file of candidate topologies (2+ trees) with KH, SH, AU, and ELW tests (.tests.tsv).
+    #[arg(long)]
+    test_trees: Option<String>,
     /// Edge-proportional partition rates (one relative rate multiplier per partition).
     #[arg(long)]
     proportional: bool,
+    /// Greedily merge partitions that improve BIC (PartitionFinder / MFP+MERGE style).
+    #[arg(long)]
+    merge_partitions: bool,
     /// Compute likelihood-based site concordance factors (sCF_L) in signals.tsv.
     #[arg(long)]
     scfl: bool,
+    /// Fit per-partition ML gene trees (.loci.treefile) and compute gene concordance factors (gCF).
+    #[arg(long)]
+    gcf: bool,
+    /// Reconstruct empirical Bayes marginal ancestral sequences (.state, .asr.fa, .asr.treefile).
+    #[arg(long)]
+    asr: bool,
     #[arg(long)]
     nj_only: bool,
     /// Protein SPR: prioritize ambiguous/conflicting edges and stop converged starts early.
     /// Use --starts to set the maximum number of starts.
     #[arg(long)]
     guided: bool,
+    /// Load per-site amino-acid equilibrium frequencies (IQ-TREE .sitefreq format) for PMSF.
+    #[arg(long)]
+    sitefreq: Option<String>,
+    /// Load a custom 20-state empirical amino-acid matrix in PAML/QMaker format (use with --model CUSTOM[+F/+FO/+G4/+R.../+C60+PMSF]).
+    #[arg(long)]
+    matrix: Option<String>,
     /// Skip writing the quartet site concordance and composition reports.
     #[arg(long)]
     no_signals: bool,
@@ -63,7 +91,17 @@ fn parse_model(value: &str) -> Result<String, String> {
     if linked::protein(value) {
         return linked::canonical(value);
     }
-    if matches!(value, "PARTITIONED" | "AUTO-BIC" | "AUTO-AIC" | "AUTO-AICc") {
+    if matches!(
+        value,
+        "PARTITIONED"
+            | "AUTO-BIC"
+            | "AUTO-AIC"
+            | "AUTO-AICc"
+            | "AUTO-FULL"
+            | "AUTO-FULL-BIC"
+            | "AUTO-FULL-AIC"
+            | "AUTO-FULL-AICc"
+    ) {
         return Ok(value.to_string());
     }
     let canon = linked::canonical(value)?;
@@ -74,24 +112,52 @@ fn parse_model(value: &str) -> Result<String, String> {
         }
         return Ok(canon);
     }
-    if matches!(base, "JC69" | "K80" | "HKY85" | "GTR" | "F81" | "TN93") {
+    if matches!(
+        base,
+        "JC69"
+            | "K80"
+            | "HKY85"
+            | "GTR"
+            | "F81"
+            | "TN93"
+            | "K81"
+            | "K81UF"
+            | "TIM2"
+            | "TIM3"
+            | "TVM"
+            | "SYM"
+    ) {
         Ok(canon)
     } else {
-        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, PARTITIONED, DNA (JC69, K80, HKY85, F81, TN93, GTR, UNREST), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam) with optional +C10/+C20, +F, +I, +G4 or +R2/+R3/+R4".into())
+        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, AUTO-FULL(-BIC/-AIC/-AICc), PARTITIONED, DNA (JC69, K80, F81, HKY85, K81, K81UF, TN93, TIM2, TIM3, TVM, SYM, GTR, UNREST), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam, CUSTOM with --matrix) with optional +C10/+C20/+C60, +W, +PMSF, +F/+FO, +I, +G4 or +R2/+R3/+R4".into())
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let now = Instant::now();
+    if let Some(ref matrix_path) = args.matrix {
+        linked::matrices::load_custom_file(matrix_path)?;
+    }
+    if args.model.split('+').next() == Some("CUSTOM") && !linked::matrices::has_custom_table() {
+        return Err("--model CUSTOM requires --matrix <PAML_DAT_FILE>".into());
+    }
     if args.guided && (!linked::protein(&args.model) || args.search != "SPR" || args.nj_only) {
         return Err("--guided requires explicit protein model and --search SPR".into());
     }
-    if args.proportional && args.model != "PARTITIONED" {
-        return Err("--proportional requires --model PARTITIONED".into());
+    if (args.proportional || args.merge_partitions || args.gcf) && args.model != "PARTITIONED" {
+        return Err(
+            "--proportional, --merge-partitions, and --gcf require --model PARTITIONED".into(),
+        );
     }
     if args.support == "tbe" && args.bootstrap == 0 {
         return Err("--support tbe requires --bootstrap N (N >= 1)".into());
+    }
+    if args.evaluate && args.tree.is_none() {
+        return Err("--evaluate requires --tree <FILE>".into());
+    }
+    if args.nj_only && (args.evaluate || args.tree.is_some() || args.test_trees.is_some()) {
+        return Err("--nj-only cannot be combined with --tree, --evaluate, or --test-trees".into());
     }
     if !(1..=16).contains(&args.starts)
         || !(1..=1024).contains(&args.threads)
@@ -106,11 +172,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.model.starts_with("UNREST") {
         return unrest::run(&args, now);
     }
+    if args.model.contains("+PMSF") || args.sitefreq.is_some() {
+        return pmsf::run(&args, now);
+    }
     if args.model == "PARTITIONED"
         || linked::protein(&args.model)
         || args.model.contains("+R")
+        || args.model.starts_with("AUTO-FULL")
         || args.proportional
         || args.scfl
+        || args.asr
+        || args.tree.is_some()
+        || args.evaluate
+        || args.test_trees.is_some()
         || args.support != "bootstrap"
         || (args.model.starts_with("AUTO-") && args.datatype.as_deref() == Some("aa"))
     {
@@ -133,7 +207,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         score,
         name,
         stats: details,
-    } = selection::fit(&d, &args.model, args.starts, spr)?;
+    } = if let Some(seed) = args.seed {
+        if args.model.starts_with("AUTO-") {
+            selection::fit(&d, &args.model, args.starts, spr)?
+        } else {
+            let (t, m, score, scores) = ml::search_seeded(&d, &args.model, args.starts, spr, seed);
+            let total_sites: usize = d.columns.iter().map(|(_, w)| *w).sum();
+            let c = selection::Criteria::new(&args.model, d.n, total_sites, score);
+            let mut stats = format!(
+                "k={}\nAIC={}\nBIC={}\nstarts={}\nstart_lnL={scores:?}\nsearch={}\nseed={seed}\n",
+                c.k,
+                c.aic,
+                c.bic,
+                args.starts,
+                if spr { "SPR" } else { "NNI" }
+            );
+            if let Some(aicc) = c.aicc {
+                stats.push_str(&format!("AICc={aicc}\n"));
+            }
+            selection::Fit {
+                tree: t,
+                model: m,
+                score,
+                name: args.model.clone(),
+                stats,
+            }
+        }
+    } else {
+        selection::fit(&d, &args.model, args.starts, spr)?
+    };
     if !score.is_finite() {
         return Err("non-finite likelihood".into());
     }

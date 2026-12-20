@@ -22,6 +22,7 @@ class ResultsPanel(QTabWidget):
     """The Log / Statistics / Summary / Queue tabs under the tree viewer."""
 
     retry_clicked = Signal()   # "retry the failed files" in the queue tab
+    root_selected = Signal(dict)   # clicked candidate root edge in ML Rooting tab
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -79,15 +80,27 @@ class ResultsPanel(QTabWidget):
         layout.addWidget(description)
         self.signals = AnalysisTable(('edge', 'length', 'sCF', 'sDF1', 'sDF2',
                                       'sCF_L', 'sDF1_L', 'sDF2_L',
+                                      'gCF', 'gDF1', 'gDF2', 'gDFP', 'gN',
                                       'used', 'sampled', 'decisive', 'A', 'B', 'C', 'D'))
         layout.addWidget(self.signals)
 
         self.composition_tab, self.composition = self._make_diag_tab(
             'comp_hint', ('taxon', 'sites', 'chi2', 'df', 'p_value', 'status'))
         self.tests_tab, self.topology_tests = self._make_diag_tab(
-            'tests_hint', ('rank', 'lnL', 'deltaL', 'p_KH', 'p_SH', 'c_ELW'))
+            'tests_hint', ('rank', 'lnL', 'deltaL', 'p_KH', 'p_SH', 'p_AU', 'c_ELW'))
         self.roots_tab, self.roots = self._make_diag_tab(
             'roots_hint', ('edge', 'lnL', 'deltaL', 'root_prob', 'position', 'left_taxa', 'right_taxa'))
+        self.roots.cellClicked.connect(self._emit_root_selected)
+        self.roots.cellDoubleClicked.connect(self._emit_root_selected)
+
+    def _emit_root_selected(self, row, _col):
+        if not 0 <= row < self.roots.rowCount():
+            return
+        payload = {}
+        for j, key in enumerate(self.roots.keys):
+            item = self.roots.item(row, j)
+            payload[key] = item.data(0) if item is not None else ''
+        self.root_selected.emit(payload)
 
     def _make_diag_tab(self, hint_key, keys):
         tab = QWidget(self)
@@ -148,16 +161,23 @@ class ResultsPanel(QTabWidget):
         has_scfl = any('sCF_L' in r for r in signals)
         for key in ('sCF_L', 'sDF1_L', 'sDF2_L'):
             self.signals.setColumnHidden(self.signals.keys.index(key), not has_scfl)
+        has_gcf = any('gCF' in r for r in signals)
+        for key in ('gCF', 'gDF1', 'gDF2', 'gDFP', 'gN'):
+            self.signals.setColumnHidden(self.signals.keys.index(key), not has_gcf)
         self._sync_tab(self.composition_tab, self.composition,
                        last.stats.get('composition', []) if last else [], 'comp_tab')
         self._sync_tab(self.tests_tab, self.topology_tests,
                        last.stats.get('topology_tests', []) if last else [], 'tests_tab')
-        self._sync_tab(self.roots_tab, self.roots,
-                       last.stats.get('roots', []) if last else [], 'roots_tab')
+        roots = last.stats.get('roots', []) if last else []
+        self._sync_tab(self.roots_tab, self.roots, roots, 'roots_tab')
+        if roots:
+            self.roots.sortItems(self.roots.keys.index('deltaL'))
         criterion = last.stats.get('criterion') if last else None
         tab_name = 'PhyRust · ' + criterion if criterion else 'ModelFinder'
         if last and last.stats.get('selection_basis') == 'full-search':
             tab_name = 'PhyRust · ' + (criterion or _t('phyrust_by_part')) + ' · ' + _t('phyrust_full_search')
+        elif last and last.stats.get('selection_basis') == 'guide-tree':
+            tab_name = 'PhyRust · ' + (criterion or _t('phyrust_by_part')) + ' · ' + _t('phyrust_guide_tree')
         elif last and last.stats.get('selection_basis') == 'fixed-NJ':
             tab_name = 'PhyRust · ' + (criterion or _t('phyrust_by_part')) + ' · ' + _t('phyrust_nj')
         self.setTabText(self.indexOf(self.models), tab_name)
@@ -176,6 +196,21 @@ class ResultsPanel(QTabWidget):
                                ('phyrust_medoid', 'medoid_rank')])
             if last.stats.get('mixture'):
                 fields.append(('phyrust_mixture', 'mixture'))
+            if last.stats.get('pmsf') == 'true':
+                fields.append(('phyrust_pmsf', 'pmsf'))
+            if last.stats.get('merged_partitions'):
+                fields.append(('phyrust_merged_parts', 'merged_partitions'))
+            if last.stats.get('gcf_loci'):
+                fields.append(('phyrust_gcf_loci', 'gcf_loci'))
+            if last.stats.get('asr_nodes'):
+                fields.append(('phyrust_asr_nodes', 'asr_nodes'))
+            if last.stats.get('ufboot_trees'):
+                fields.extend([('phyrust_ufb_trees', 'ufboot_trees'),
+                               ('phyrust_ufb_corr', 'ufboot_corr')])
+            if last.stats.get('evaluated_tree') == 'true':
+                fields.append(('phyrust_evaluated', 'evaluated_tree'))
+            if last.stats.get('tested_trees'):
+                fields.append(('phyrust_tested_trees', 'tested_trees'))
             if last.stats.get('pinv'):
                 fields.append(('stats_field_pinv', 'pinv'))
             if last.stats.get('freerate'):

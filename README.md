@@ -2,9 +2,9 @@
 
 English | [Русский](README.ru.md)
 
-Open-source desktop tool for building maximum-likelihood phylogenetic trees from FASTA files. It aligns unaligned sequences with MUSCLE, runs **PhyRust** (built-in Rust engine with AVX2/FMA acceleration, `+C10/+C20` profile mixtures, FreeRate, `UNREST` ML rooting and single-pass diagnostics), **PhyML** (serial or MPI), **RAxML-NG** or **IQ-TREE** (ModelFinder, ultrafast bootstrap) and shows the tree in an interactive viewer. Single files or whole folders, with a run history and parameter presets. Ready-to-run packages for Windows and Linux with all analysis programs included. English/Russian interface, dark and light themes.
+Open-source desktop tool for building maximum-likelihood phylogenetic trees from FASTA files. It aligns unaligned sequences with MUSCLE, runs **PhyRust** (built-in Rust engine with AVX2/FMA acceleration, Ultrafast Bootstrap + SH-aLRT, 12 reversible DNA models, `+C10/+C20/+C60+PMSF` profile mixtures, FreeRate `+R`/`+I+R`, custom PAML matrices, `UNREST` ML rooting and single-pass diagnostics), **PhyML** (serial or MPI), **RAxML-NG** or **IQ-TREE** and shows the tree in an interactive viewer. Single files or whole folders, with a run history and parameter presets. Ready-to-run packages for Windows and Linux with all analysis programs included. English/Russian interface, dark and light themes.
 
-![phymlGUI: PhyML with MPI bootstrap on mammalian cytochrome b](docs/screenshots/main.png)
+![phymlGUI with PhyRust: GTR+G4, SH-aLRT + 1000 UFBoot and sCF_L on mammalian cytochrome b](docs/screenshots/phyrust_main.png)
 
 ## Features
 
@@ -23,39 +23,68 @@ Open-source desktop tool for building maximum-likelihood phylogenetic trees from
 - **Comparison:** majority-rule consensus from bootstrap trees and Robinson–Foulds distance between two topologies.
 - **Export:** PNG, SVG and PDF.
 
-![Dark theme, slanted layout](docs/screenshots/dark.png)
+![Dark theme: 29-taxon Anolis tree with dual SH-aLRT/UFBoot supports, site-conflict overlay and sCF/sCF_L table](docs/screenshots/phyrust_dark.png)
 
-### 3. PhyRust — built-in Rust phylogenetic engine (new in 2.2.0)
+### 3. PhyRust — built-in Rust phylogenetic engine
 
-**PhyRust** is a zero-dependency, single-binary (~3.3 MB) Rust ML engine bundled directly with phymlGUI — no OpenMPI or OpenMP DLLs required.
+**PhyRust** (`0.19.0`) is a zero-dependency, single-binary (~5 MB) Rust ML engine bundled directly with phymlGUI — no OpenMPI, OpenMP DLLs, or external runtime required.
 
-- **Models:** 6 reversible DNA models (`JC69`, `K80`, `F81`, `HKY85`, `TN93`, `GTR`), non-reversible 12-parameter **`UNREST`** with **outgroup-free ML rooting**, 9 empirical protein matrices (`LG`, `WAG`, `POISSON`, `LGWAG`, `JTT`, `VT`, `MTREV`, `CPREV`, `Q.PFAM`), site-heterogeneous empirical profile mixtures **`+C10` / `+C20`** (Quang et al., 2008), discrete Gamma **`+G4`**, **FreeRate `+R2..+R4`**, invariant sites **`+I`**, empirical frequencies **`+F`**, automatic model selection (`AUTO-BIC`/`AIC`/`AICc`), and partitioned analyses with **edge-proportional partition rates** (`--proportional`).
-- **Fast branch support:** `aBayes`, `SH-aLRT`, Transfer Bootstrap Expectation (**TBE**), and classic Felsenstein bootstrap (**FBP**).
-- **Single-pass diagnostics (with dedicated GUI tabs):** parsimony `sCF` and likelihood-based **`sCF_L`** site concordance factors (with conflict overlay directly on the tree), per-taxon compositional homogeneity **$\chi^2$ test**, multi-start **RELL topology tests (`KH`, `SH`, `ELW`)**, and per-edge **ML root probabilities** for `UNREST`.
+**Why PhyRust matters scientifically:** in everyday phylogenetics, researchers typically have to choose between **RAxML-NG** (raw search speed, but no `UFBoot`, no `SH-aLRT`, no `C10–C60`/PMSF profile mixtures, no `UNREST` rooting, and no built-in model selection or concordance factors) and **IQ-TREE 2** (rich models, `UFBoot2`, and diagnostics, but significantly slower on empirical protein searches and requiring multi-step CLI pipelines for `PMSF` or `sCF`). PhyRust brings both worlds together in one reproducible, cross-platform binary:
 
-#### Head-to-head benchmarks (4 threads, Linux x86_64 AVX2/FMA)
+- **Full substitution model hierarchy:** all 12 reversible DNA models (`JC69`, `K80`/`K2P`, `F81`, `HKY85`/`HKY`, `TN93`/`TN`, `K81`/`K3P`, `K81UF`/`K3Pu`, `TIM2`, `TIM3`, `TVM`, `SYM`, `GTR`), non-reversible 12-parameter **`UNREST`** with **outgroup-free ML rooting**, 9 empirical AA matrices (`LG`, `WAG`, `POISSON`, `LGWAG`, `JTT`, `VT`, `MTREV`, `CPREV`, `Q.PFAM`), **custom PAML/QMaker protein matrices** (`--model CUSTOM --matrix file.dat`), empirical (`+F`) and ML-optimized (`+FO`) frequencies, discrete Gamma (`+G4`), invariant sites (`+I`), **FreeRate (`+R2..+R4` and `+I+R2..+I+R4`)**, site-heterogeneous profile mixtures **`+C10` / `+C20` / `+C60`**, **1-step `+PMSF`** (Posterior Mean Site Frequencies with `.sitefreq` export/import), **`AUTO-FULL`** automatic model selection (which also screens site-heterogeneous `+C10/+C20` mixtures on proteins), and partitioned analyses with **edge-proportional rates** (`--proportional`) and **BIC partition merging** (`--merge-partitions`).
+- **Publication branch support:** Ultrafast Bootstrap (**`UFBoot`**), dual **`SH-aLRT (1000) + UFBoot`** labels (`99.2/100.0`, including 1-step `LG+C60+G4+PMSF`), `aBayes`, `SH-aLRT`, Transfer Bootstrap Expectation (**`TBE`**), and standard nonparametric bootstrap (**`FBP`**).
+- **Single-pass diagnostics & tree tools:** parsimony `sCF` and likelihood-based **`sCF_L`** site concordance factors (with conflict branch overlay), gene concordance factors (**`gCF`**), per-taxon compositional homogeneity **$\chi^2$ test** (red bold tips on the tree), empirical Bayes marginal ancestral sequence reconstruction (**`ASR`**), per-edge **ML root probabilities** (`UNREST`), reproducible `--seed`, user starting trees (`--tree`), fixed-topology evaluation (`--evaluate`), and 10,000-replicate RELL topology tests (**`KH`, `SH`, `AU`, `ELW`** via `--test-trees`).
 
-All output topologies were re-evaluated on a unified IQ-TREE 2.4.0 scale (`RF = 0.000` means identical unrooted topology). Reproducible via `python scripts/benchmark_engines.py --threads 4`.
+![PhyRust AUTO-FULL ModelFinder across 12 DNA models, +FO and FreeRate +I+R](docs/screenshots/phyrust_modelfinder.png)
 
-| Dataset / Suite | Model | PhyRust | IQ-TREE 2.4 | RAxML-NG 2.0 | PhyML (1T) | Topology Accuracy |
-|---|---|---:|---:|---:|---:|---|
-| `woodmouse` (15 × 965 nt) | `GTR+G4` | **0.12 s** | 0.53 s | 0.04 s | 0.12 s | `RF = 0.000`, `ΔlnL = 0.00` |
-| `yeast` (8 × 127k nt) | `GTR+I+G4` | **4.98 s** | 8.25 s | 0.49 s | — | `RF = 0.000`, `ΔlnL = 0.00` |
-| `primates` mtDNA (7 × 3,331 AA) | `MTREV+R3` | **0.16 s** | 1.03 s | 0.12 s | — | `RF = 0.000`, `ΔlnL = +0.08` |
-| `chloroplast` (19 × 5,144 AA) | `CPREV+G4` | **5.50 s** | 40.55 s | 8.20 s | 91.41 s | `RF = 0.000`, `ΔlnL = 0.00` |
-| `Pkinase` (38 × 419 AA) | `LG+G4` | **3.07 s** | 23.92 s | 4.43 s | 156.77 s | `RF = 0.000` vs IQ *(+1.24 lnL vs RX)* |
-| `fn3` (98 × 117 AA, short noisy) | `LG+G4` | **7.62 s** | 106.23 s | 8.59 s | — | `lnL = −18578.7` *(RX −18575.4, IQ −18571.4)* |
-| `sim-100` (100 × 500 AA) | `LG+G4` | **3.50 s** | 49.52 s | 8.19 s | — | `RF = 0.000`, `ΔlnL = 0.00` |
-| `large-1000` (1,000 × 1,024 AA) | `LG+G4` (NNI) | **14.95 s** | 42.30 s (`-fast`) | `>300 s` | — | `RF = 0.000` across all 997 splits |
-| **AA `LG+G4` sim** (6 × 24 taxa) | `LG+G4` | **0.92 s** | 9.43 s | 0.97 s | — | Identical true-tree `RF = 0.0079` |
-| **C20 LBA sim** (6 × Felsenstein zone) | `LG+C20+G4` | **4.42 s** | 39.55 s | *no C20* | *no C20* | **`RF = 0.125`** (vs `0.417` under `LG+G4`) |
-| **UNREST ML rooting** (8 × 12 taxa) | `UNREST+G4` | **2.44 s** | 2.64 s (`12.12`) | *unsupported* | *unsupported* | **8/8 (100%) exact root**, `RF = 0.000` |
-| **Diagnostics pass** (`chloroplast`) | `CPREV+G4` + `aBayes` + `sCF/sCF_L` + $\chi^2$ + RELL | **8.12 s** (`5.65 s` SH-aLRT) | 40.79 s *(2 passes)* | 234.0 s *(100 TBE)* | — | All diagnostics in a single run |
+![Outgroup-free UNREST+G4 ML rooting with per-edge root probabilities](docs/screenshots/phyrust_unrest.png)
 
-**Choosing an engine in phymlGUI:**
-- **PhyRust** — fastest default choice for protein alignments (`LG`/`WAG`/`MTREV`/`CPREV`/`Q.PFAM` + `FreeRate`), site-heterogeneous `+C10/+C20` LBA resistance (**~9× faster than IQ-TREE 2**), outgroup-free `UNREST` ML rooting, large protein trees (1,000+ taxa), and instant single-pass diagnostics (`sCF/sCF_L`, $\chi^2$, RELL, `aBayes`/`SH-aLRT`).
-- **IQ-TREE 2** — best for `UFBoot2`, `+C60`/PMSF, codon models, `ModelFinder` over 500+ models, and ultra-deep stochastic search on short, noisy multi-taxon alignments.
-- **RAxML-NG** — fastest for short/medium DNA SPR searches and large-scale standard FBP/TBE bootstrapping.
+#### Thorough benchmarks (8 threads, Linux x86_64 AVX2/FMA, `--seed 42`)
+
+Tested head-to-head against **IQ-TREE 2.4.0** and **RAxML-NG 2.0.3** under identical substitution models (`GTR+FO+G4` on DNA so all three engines optimize equilibrium frequencies by ML; `LG+G4` on proteins). Every output topology was re-evaluated on a unified IQ-TREE 2.4.0 likelihood scale (`RF = 0.000` = identical unrooted tree; `ΔlnL > 0` = better topology than the competitor).
+
+##### A. Empirical ML tree search (10 datasets, DNA & protein)
+
+| Dataset | Size | Model | PhyRust (`--starts 1`) | IQ-TREE 2.4 | RAxML-NG 2.0 | Speedup vs IQ / RX | Accuracy vs IQ-TREE / RAxML-NG |
+|---|---|---|---:|---:|---:|---:|---|
+| `Primates_2part` | 12 × 898 nt | `GTR+FO+G4` | **0.11 s** | 0.60 s | 0.15 s | **5.3×** / **1.4×** | `RF = 0.000`, `ΔlnL = 0.00` |
+| `woodmouse` | 15 × 965 nt | `GTR+FO+G4` | **0.015 s** | 0.76 s | 0.08 s | **50.7×** / **5.1×** | `RF = 0.000` *(identical tree)* |
+| `Darwins-finches` | 16 × 1,123 nt | `GTR+FO+G4` | **0.022 s** | 0.60 s | 0.11 s | **27.2×** / **5.0×** | `ΔlnL = −0.08` / `−0.05` *(near-zero edges)* |
+| `anolis` | 29 × 1,456 nt | `GTR+FO+G4` | **0.60 s** | 2.91 s | 1.20 s | **4.9×** / **2.0×** | `RF = 0.000` vs IQ *(+0.11 lnL vs RX)* |
+| `carnivores` | 62 × 10,869 nt | `GTR+FO+G4` | **5.03 s** | 21.52 s | 16.84 s | **4.3×** / **3.3×** | `RF = 0.000`, `ΔlnL = 0.00` |
+| `yeast` | 8 × 127,026 nt | `GTR+FO+G4` | **1.62 s** | 2.79 s | **1.00 s** | **1.7×** / 0.62× | `RF = 0.000`, `ΔlnL = 0.00` |
+| `primates` | 7 × 3,331 aa | `LG+G4` | **0.12 s** | 0.82 s | 0.20 s | **7.1×** / **1.7×** | `RF = 0.000`, `ΔlnL = 0.00` |
+| `chloroplast` | 19 × 5,144 aa | `LG+G4` | **2.70 s** | 25.74 s | 7.85 s | **9.6×** / **2.9×** | `RF = 0.062`, `ΔlnL = −0.09` *(1 ambiguous split)* |
+| `Pkinase` | 38 × 419 aa | `LG+G4` | **1.25 s** | 15.77 s | 19.24 s | **12.7×** / **15.4×** | `RF = 0.000` vs IQ *(+0.04 lnL vs RX)* |
+| `fn3` *(hard domain)* | 98 × 117 aa | `LG+G4` | **12.29 s** *(s8: 40.34 s)* | 83.23 s | 34.46 s *(20 starts)* | **6.8×** / **2.8×** | **s1: `+5.77 lnL` vs IQ** (`−10.29` vs RX); **s8: `−18554.7` (beats both IQ `−18571.4` & RX `−18555.4`)** |
+
+##### B. Publication workflows: `SH-aLRT + 1000 UFBoot`, `AUTO-FULL` vs `MFP`, and 1-step `C60+PMSF`
+
+| Workflow & Dataset | Model | PhyRust (8T) | IQ-TREE 2.4 (8T) | Speedup | Agreement / Scientific Notes |
+|---|---|---:|---:|---:|---|
+| **Dual `SH-aLRT + 1000 UFBoot`** (`anolis`) | `GTR+G4` | **1.34 s** | 3.26 s | **2.4×** | 26/26 splits, UFB `r = 0.984`, `MAE = 1.45%` *(no UFBoot/SH-aLRT in RAxML-NG)* |
+| **Dual `SH-aLRT + 1000 UFBoot`** (`yeast`, 127k nt) | `GTR+G4` | **2.05 s** | 3.87 s | **1.9×** | 5/5 splits, SH-aLRT & UFB `r = 1.000`, `MAE = 0.00%` |
+| **Dual `SH-aLRT + 1000 UFBoot`** (`primates`) | `LG+G4` | **0.15 s** | 1.04 s | **7.1×** | 4/4 splits, SH-aLRT & UFB `r = 1.000`, `MAE ≤ 0.12%` |
+| **Dual `SH-aLRT + 1000 UFBoot`** (`chloroplast`) | `LG+G4` | **5.87 s** | 27.53 s | **4.7×** | 16/16 splits, SH-aLRT `r = 0.996`, UFB `r = 0.998`, `MAE = 0.67%` |
+| **`AUTO-FULL` vs `-m MFP`** (`anolis`, DNA) | auto | **2.26 s** (`GTR+I+G4`) | 8.60 s (`GTR+F+I+G4`) | **3.8×** | Identical best model & likelihood (`−20167.45` vs `−20167.43`) |
+| **`AUTO-FULL` vs `-m MFP`** (`primates`, AA) | auto | **0.53 s** (`MTREV+G4`) | 1.53 s (`mtVer+G4`) | **2.9×** | IQ-TREE picks built-in `mtVer` (`+165 lnL`); loadable in PhyRust via `--matrix` |
+| **`AUTO-FULL` vs `-m MFP`** (`chloroplast`, AA) | auto | **70.00 s** (`Q.PFAM+C20+G4`) | 101.16 s (`LG+R4`) | **1.45×** | PhyRust automatically screens `+C10/+C20` mixtures and gains **`+721 lnL`** |
+| **1-step `C60+PMSF` + dual support** (`primates`) | `LG+C60+G4+PMSF` | **0.72 s** *(1 step)* | 3.77 s *(2 steps)* | **5.3×** | 4/4 identical splits; no manual guide-tree juggling *(unsupported in RAxML-NG)* |
+
+##### C. Ground-truth simulations (systematic bias resistance & outgroup-free rooting, 8 threads)
+
+| Validation Suite | PhyRust | IQ-TREE 2.4 | RAxML-NG 2.0 | Scientific Conclusion |
+|---|---:|---:|---:|---|
+| **C20 Long-Branch Attraction** (6 × 1,000 AA, Felsenstein zone) | **`RF = 0.000` (6/6 exact)**, `3.46 s` (`LG+C20+G4`) | `RF = 0.000` (6/6 exact), `22.35 s` (`LG+C20+G4`) | `RF = 0.417` (0/6, `LG+G4`, *no C20*) | Homogeneous `LG+G4` fails LBA (`RF = 0.417`); PhyRust `C20` recovers 100% of true trees **6.5× faster than IQ-TREE 2** |
+| **UNREST ML Rooting** (8 × 12 taxa × 3,000 nt) | **8/8 (100%) exact root**, `RF = 0.000`, `0.47 s` | 8/8 (100%) exact root, `RF = 0.000`, `2.06 s` (`12.12+G4`) | *unsupported* | Recovers the true root without an outgroup **4.4× faster than IQ-TREE 2** |
+
+**Multi-core scaling (8 physical / 16 logical cores, deterministic identical `lnL` across thread counts):**
+`carnivores` (`GTR+FO+G4`): `15.3 s` (1T) → `5.1 s` (4T) → **`4.6 s` (8T)**; `chloroplast` (`LG+G4`): `7.0 s` (1T) → `3.0 s` (4T) → **`2.7 s` (8T)**; `fn3` (`--starts 8`): `66.7 s` (4T) → **`41.1 s` (8T)** (`1.62×` faster over 4T while finding `−18554.7`).
+
+**Honest limitations — when IQ-TREE 2 or RAxML-NG still make sense:**
+- **Ultra-long, few-taxon DNA supermatrices:** on `yeast` (8 × 127k nt), RAxML-NG's site-parallel SIMD loop is still faster (`1.00 s` vs `1.62 s`), though PhyRust matches its exact tree (`RF = 0.000`) and beats IQ-TREE 2 (`2.79 s`).
+- **Hard multi-modal short alignments:** on `fn3` (98 × 117 aa), PhyRust `--starts 1` (`12.3 s`) outperforms IQ-TREE 2 (`+5.77 lnL`, `6.8×` faster) while RAxML-NG's 20-start default (`34.5 s`) reaches `−18555.4`; set **Starting trees = 4–8** in PhyRust (`40.3 s` at 8T → `−18554.7`) to beat both.
+- **Specialized model families:** IQ-TREE 2 includes built-in niche matrices and model classes not bundled in PhyRust (e.g., `mtVer`, `Q.plant`, `Q.insect`, codon models, Lie-Markov models, GHOST heterotachy). For any custom 20-state empirical protein matrix in PAML/QMaker `.dat` format, PhyRust supports `--model CUSTOM --matrix <file>`.
 
 ### 4. IQ-TREE with ModelFinder
 - **Model selection:** `MFP` lets ModelFinder choose the substitution model; the chosen model, log-likelihood, gamma shape and run time appear in the Statistics tab.
@@ -90,7 +119,7 @@ The same pipeline without the window, for scripts and servers:
 
 ```bash
 phymlgui-cli.exe --file data.fasta                  # Windows package
-./phymlGUI-2.1.0-x86_64.AppImage --batch folder/    # Linux package
+./phymlGUI-2.3.0-x86_64.AppImage --batch folder/    # Linux package
 python phymlgui.py --file data.fasta --config preset.json
 ```
 
@@ -110,7 +139,7 @@ Bundled programs (in `bin/`, licences in `licenses/`):
 
 | Program | Windows | Linux |
 | --- | --- | --- |
-| [PhyRust](phyrust/) | 0.18.0 (native, zero-dep) | 0.18.0 (native, zero-dep) |
+| [PhyRust](phyrust/) | 0.19.0 (native, zero-dep) | 0.19.0 (native, zero-dep) |
 | [PhyML](https://github.com/stephaneguindon/phyml) | 3.3, MPI build | 3.3.20260528, serial and MPI builds |
 | [IQ-TREE](https://github.com/iqtree/iqtree2) | 2.4.0 | 2.4.0 |
 | [MUSCLE](https://github.com/rcedgar/muscle) | 5.3 | 5.3 |
@@ -152,7 +181,7 @@ Next to each input file:
 - `*_phyml_tree.txt`, `*_phyml_stats.txt`, `*_phyml_boot_trees.txt`: PhyML results
 - `*.treefile`, `*.iqtree`, `*.log`: IQ-TREE results
 - `*.raxml.bestTree`, `*.raxml.support`, `*.raxml.log` — RAxML-NG
-- `*.phyrust.treefile`, `*.phyrust.stats`, `*.phyrust.signals.tsv`, `*.phyrust.composition.tsv`, `*.phyrust.tests.tsv`, `*.phyrust.roots.tsv` — PhyRust
+- `*.phyrust.treefile`, `*.phyrust.stats`, `*.phyrust.boot`, `*.phyrust.signals.tsv`, `*.phyrust.composition.tsv`, `*.phyrust.tests.tsv`, `*.phyrust.roots.tsv`, `*.phyrust.sitefreq`, `*.phyrust.state`, `*.phyrust.asr.fa`, `*.phyrust.loci.treefile` — PhyRust
 - `phymlgui_summary.csv`, `phymlgui_summary.xlsx`: one row per file
 
 ## Citation
@@ -161,7 +190,9 @@ If you use phymlGUI in published work, please cite the programs that did the ana
 
 - **PhyML:** Guindon S, Dufayard J-F, Lefort V, Anisimova M, Hordijk W, Gascuel O. New algorithms and methods to estimate maximum-likelihood phylogenies: assessing the performance of PhyML 3.0. *Systematic Biology* 59(3):307–321, 2010.
 - **IQ-TREE 2:** Minh BQ, Schmidt HA, Chernomor O, et al. IQ-TREE 2: new models and efficient methods for phylogenetic inference in the genomic era. *Molecular Biology and Evolution* 37(5):1530–1534, 2020.
+- **RAxML-NG:** Kozlov AM, Darriba D, Flouri T, Morel B, Stamatakis A. RAxML-NG: a fast, scalable and user-friendly tool for maximum likelihood phylogenetic inference. *Bioinformatics* 35(21):4453–4455, 2019.
 - **MUSCLE 5:** Edgar RC. Muscle5: high-accuracy alignment ensembles enable unbiased assessments of sequence homology and phylogeny. *Nature Communications* 13:6968, 2022.
+- **Methods implemented in PhyRust:** Quang LS, Gascuel O, Lartillot N (*Bioinformatics* 2008, C10–C60); Hoang DT et al. (*Mol Biol Evol* 2018, UFBoot2); Wang HC et al. (*Syst Biol* 2018, PMSF); Lemoine F et al. (*Nature* 2018, TBE); Minh BQ et al. (*Mol Biol Evol* 2020, sCF/gCF); Shimodaira H (*Syst Biol* 2002, AU test).
 
 ## License
 

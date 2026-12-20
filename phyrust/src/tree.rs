@@ -28,6 +28,7 @@ impl PairMove {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Nni {
     pub edge: usize,
     pub index: usize,
@@ -480,9 +481,339 @@ impl Tree {
         }
         format!("{};", render(self, self.n, usize::MAX, names, labels))
     }
+    pub fn newick_named_nodes(&self, names: &[String], node_names: &[String]) -> String {
+        fn render(
+            t: &Tree,
+            u: usize,
+            parent: usize,
+            names: &[String],
+            node_names: &[String],
+        ) -> String {
+            if u < t.n {
+                let s = &names[u];
+                return if s.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c)) {
+                    s.clone()
+                } else {
+                    format!("'{}'", s.replace('\'', "''"))
+                };
+            }
+            let parts = t
+                .children(u, parent)
+                .map(|(v, i)| {
+                    format!(
+                        "{}:{:.10}",
+                        render(t, v, u, names, node_names),
+                        t.edges[i].length
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("({parts}){}", node_names[u - t.n])
+        }
+        format!("{};", render(self, self.n, usize::MAX, names, node_names))
+    }
 }
 
 impl Tree {
+    /// Parse a single Newick tree (rooted, unrooted, or with polytomies) and map its leaves
+    /// to `names[0..n]`, returning a canonical unrooted binary `Tree` with `2*n - 3` edges.
+    pub fn from_newick(input: &str, names: &[String]) -> Result<Self, String> {
+        let mut trees = Self::parse_newick_set(input, names)?;
+        if trees.len() != 1 {
+            return Err(format!("expected 1 Newick tree, found {}", trees.len()));
+        }
+        Ok(trees.remove(0))
+    }
+
+    /// Parse one or more semicolon-terminated Newick trees from `input`.
+    pub fn parse_newick_set(input: &str, names: &[String]) -> Result<Vec<Self>, String> {
+        let n = names.len();
+        if n < 3 {
+            return Err("Newick parsing requires at least 3 taxa".into());
+        }
+        let name_map: std::collections::HashMap<&str, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), i))
+            .collect();
+
+        struct Ast {
+            name: Option<String>,
+            length: Option<f64>,
+            children: Vec<Ast>,
+        }
+
+        struct Parser<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> Parser<'a> {
+            fn skip_ws(&mut self) {
+                while self.pos < self.bytes.len() {
+                    let b = self.bytes[self.pos];
+                    if b.is_ascii_whitespace() {
+                        self.pos += 1;
+                    } else if b == b'[' {
+                        self.pos += 1;
+                        while self.pos < self.bytes.len() && self.bytes[self.pos] != b']' {
+                            self.pos += 1;
+                        }
+                        if self.pos < self.bytes.len() {
+                            self.pos += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            fn peek(&mut self) -> Option<u8> {
+                self.skip_ws();
+                self.bytes.get(self.pos).copied()
+            }
+            fn parse_label(&mut self) -> Result<Option<String>, String> {
+                self.skip_ws();
+                if self.pos >= self.bytes.len() {
+                    return Ok(None);
+                }
+                if self.bytes[self.pos] == b'\'' {
+                    self.pos += 1;
+                    let mut out = String::new();
+                    while self.pos < self.bytes.len() {
+                        if self.bytes[self.pos] == b'\'' {
+                            if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'\''
+                            {
+                                out.push('\'');
+                                self.pos += 2;
+                            } else {
+                                self.pos += 1;
+                                return Ok(Some(out));
+                            }
+                        } else {
+                            out.push(self.bytes[self.pos] as char);
+                            self.pos += 1;
+                        }
+                    }
+                    return Err("unterminated quoted taxon label in Newick".into());
+                }
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let b = self.bytes[self.pos];
+                    if matches!(b, b',' | b')' | b'(' | b':' | b';' | b'[')
+                        || b.is_ascii_whitespace()
+                    {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    Ok(None)
+                } else {
+                    Ok(Some(
+                        String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned(),
+                    ))
+                }
+            }
+            fn parse_length(&mut self) -> Result<Option<f64>, String> {
+                if self.peek() != Some(b':') {
+                    return Ok(None);
+                }
+                self.pos += 1;
+                self.skip_ws();
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let b = self.bytes[self.pos];
+                    if matches!(b, b',' | b')' | b';' | b'[') || b.is_ascii_whitespace() {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let token = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "invalid UTF-8 branch length in Newick".to_string())?;
+                let val: f64 = token
+                    .parse()
+                    .map_err(|_| format!("invalid branch length '{token}' in Newick"))?;
+                Ok(Some(val))
+            }
+            fn parse_node(&mut self) -> Result<Ast, String> {
+                let mut children = Vec::new();
+                if self.peek() == Some(b'(') {
+                    self.pos += 1;
+                    loop {
+                        children.push(self.parse_node()?);
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b')') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "unexpected byte {:?} while parsing Newick subtree",
+                                    other.map(|c| c as char)
+                                ));
+                            }
+                        }
+                    }
+                }
+                let name = self.parse_label()?;
+                let length = self.parse_length()?;
+                Ok(Ast {
+                    name,
+                    length,
+                    children,
+                })
+            }
+        }
+
+        fn collapse_unary(mut node: Ast) -> Ast {
+            node.children = node.children.into_iter().map(collapse_unary).collect();
+            while node.children.len() == 1 {
+                let mut only = node.children.remove(0);
+                let sum = match (only.length, node.length) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                only.length = sum;
+                node = only;
+            }
+            node
+        }
+
+        fn binarize_subtree(mut node: Ast) -> Ast {
+            node.children = node.children.into_iter().map(binarize_subtree).collect();
+            while node.children.len() > 2 {
+                let b = node.children.pop().unwrap();
+                let a = node.children.pop().unwrap();
+                node.children.push(Ast {
+                    name: None,
+                    length: Some(1e-5),
+                    children: vec![a, b],
+                });
+            }
+            node
+        }
+
+        fn build_subtree(
+            node: &Ast,
+            name_map: &std::collections::HashMap<&str, usize>,
+            seen: &mut [bool],
+            next_internal: &mut usize,
+            edges: &mut Vec<Edge>,
+        ) -> Result<usize, String> {
+            if node.children.is_empty() {
+                let raw = node
+                    .name
+                    .as_deref()
+                    .ok_or_else(|| "missing taxon label in Newick leaf".to_string())?;
+                let &id = name_map
+                    .get(raw)
+                    .or_else(|| {
+                        let alt = raw.replace('_', " ");
+                        name_map.get(alt.as_str())
+                    })
+                    .ok_or_else(|| format!("taxon '{raw}' in Newick not found in alignment"))?;
+                if seen[id] {
+                    return Err(format!("duplicate taxon '{raw}' in Newick tree"));
+                }
+                seen[id] = true;
+                return Ok(id);
+            }
+            let u = *next_internal;
+            *next_internal += 1;
+            for ch in &node.children {
+                let v = build_subtree(ch, name_map, seen, next_internal, edges)?;
+                let len = ch.length.unwrap_or(0.05).clamp(1e-7, 10.0);
+                edges.push(Edge {
+                    ends: [u, v],
+                    length: len,
+                });
+            }
+            Ok(u)
+        }
+
+        let mut parser = Parser {
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let mut trees = Vec::new();
+        while parser.peek().is_some() {
+            let mut root = collapse_unary(parser.parse_node()?);
+            if parser.peek() != Some(b';') {
+                return Err("expected ';' at end of Newick tree".into());
+            }
+            parser.pos += 1;
+            root.children = root.children.into_iter().map(binarize_subtree).collect();
+            while root.children.len() > 3 {
+                let b = root.children.pop().unwrap();
+                let a = root.children.pop().unwrap();
+                root.children.push(Ast {
+                    name: None,
+                    length: Some(1e-5),
+                    children: vec![a, b],
+                });
+            }
+            let mut seen = vec![false; n];
+            let mut next_internal = n;
+            let mut edges = Vec::with_capacity(2 * n - 3);
+            if root.children.len() == 2 {
+                let a = &root.children[0];
+                let b = &root.children[1];
+                let u = build_subtree(a, &name_map, &mut seen, &mut next_internal, &mut edges)?;
+                let v = build_subtree(b, &name_map, &mut seen, &mut next_internal, &mut edges)?;
+                let len = match (a.length, b.length) {
+                    (Some(x), Some(y)) => (x + y).clamp(1e-7, 10.0),
+                    (Some(x), None) => x.clamp(1e-7, 10.0),
+                    (None, Some(y)) => y.clamp(1e-7, 10.0),
+                    (None, None) => 0.05,
+                };
+                edges.push(Edge {
+                    ends: [u, v],
+                    length: len,
+                });
+            } else if root.children.len() == 3 {
+                let r = next_internal;
+                next_internal += 1;
+                for ch in &root.children {
+                    let v =
+                        build_subtree(ch, &name_map, &mut seen, &mut next_internal, &mut edges)?;
+                    let len = ch.length.unwrap_or(0.05).clamp(1e-7, 10.0);
+                    edges.push(Edge {
+                        ends: [r, v],
+                        length: len,
+                    });
+                }
+            } else {
+                return Err("Newick root must have at least 2 children".into());
+            }
+            if !seen.iter().all(|&x| x) {
+                let missing: Vec<&str> = names
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| !seen[i])
+                    .map(|(_, s)| s.as_str())
+                    .collect();
+                return Err(format!(
+                    "Newick tree is missing alignment taxa: {}",
+                    missing.join(", ")
+                ));
+            }
+            if edges.len() != 2 * n - 3 || next_internal != 2 * n - 2 {
+                return Err(format!(
+                    "malformed Newick topology: expected {} edges, got {}",
+                    2 * n - 3,
+                    edges.len()
+                ));
+            }
+            trees.push(Tree { n, edges });
+        }
+        if trees.is_empty() {
+            return Err("no Newick tree found".into());
+        }
+        Ok(trees)
+    }
+
     pub fn signature(&self) -> Vec<Vec<usize>> {
         let mut key = self.splits();
         key.sort_unstable();
@@ -492,8 +823,12 @@ impl Tree {
     // First start is NJ. Generate reproducible alternative topologies by
     // relabelling tips. Do not spend search time twice on the same split set.
     pub fn starts(&self, count: usize) -> Vec<Self> {
+        self.starts_seeded(count, 42)
+    }
+
+    pub fn starts_seeded(&self, count: usize, seed: u64) -> Vec<Self> {
         use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
-        let mut rng = StdRng::seed_from_u64(42);
+        let mut rng = StdRng::seed_from_u64(seed);
         let mut starts = vec![self.clone()];
         if count == 1 {
             return starts;
@@ -811,4 +1146,31 @@ fn sorted_q_search_matches_exhaustive_splits() {
             .iter()
             .all(|e| e.length.is_finite() && e.length > 0.));
     }
+}
+
+#[test]
+fn newick_roundtrip_rooted_unrooted_and_polytomy() {
+    let names: Vec<String> = ["A", "B", "C", "D", "E"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    // Rooted tree with dual support label and comment.
+    let rooted = "((A:0.1,B:0.2)95.5/99:0.3,(C:0.15,(D:0.05,E:0.08)[comment]:0.25):0.4);";
+    let t1 = Tree::from_newick(rooted, &names).unwrap();
+    assert_eq!(t1.n, 5);
+    assert_eq!(t1.edges.len(), 7);
+    let nwk = t1.newick(&names, &Supports::new(), 0);
+    let t2 = Tree::from_newick(&nwk, &names).unwrap();
+    assert_eq!(t1.signature(), t2.signature());
+
+    // Multi-tree file with a polytomy.
+    let multi =
+        "((A:0.1,B:0.1,C:0.1):0.2,D:0.3,E:0.3);\n(A:0.1,(B:0.1,C:0.1):0.2,(D:0.1,E:0.1):0.2);\n";
+    let set = Tree::parse_newick_set(multi, &names).unwrap();
+    assert_eq!(set.len(), 2);
+    assert_eq!(set[0].edges.len(), 7);
+    assert_eq!(set[1].edges.len(), 7);
+
+    // Missing taxon rejected.
+    assert!(Tree::from_newick("(A:0.1,B:0.1,(C:0.1,D:0.1):0.1);", &names).is_err());
 }

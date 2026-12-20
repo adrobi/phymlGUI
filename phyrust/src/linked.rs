@@ -1,7 +1,7 @@
 // Shared branch lengths, separate reversible generators. Sites are one-based in files.
 use crate::{
     data::{Alignment, Patterns},
-    ml::maximize,
+    ml::{maximize, maximize_local},
     selection::Criteria,
     tree::{Nni, Supports, Tree},
     Args,
@@ -19,16 +19,74 @@ use std::{
 
 mod diagnostics;
 mod guided;
-mod matrices;
-mod support;
+pub(crate) mod matrices;
+pub(crate) mod support;
 
 pub fn write_composition_public(path: &str, a: &Alignment, states: usize) -> io::Result<usize> {
     diagnostics::write_composition(path, a, states)
 }
 
-const DNA: [&str; 6] = ["JC69", "K80", "F81", "HKY85", "TN93", "GTR"];
+pub(crate) struct PmsfGuide {
+    pub tree: Tree,
+    pub freqs: Vec<[f64; 20]>,
+    pub alpha: Option<f64>,
+    pub pinv: Option<f64>,
+    pub freerate: Option<Vec<(f64, f64)>>,
+    pub mixture_weights: Option<Vec<f64>>,
+}
+
+pub(crate) fn fit_guide_for_pmsf(
+    data: &Patterns,
+    base_model: &str,
+    mixture_model: &str,
+) -> PmsfGuide {
+    let mut base_blocks = vec![Block::new(base_model, data.clone())];
+    let mut tree = data.start_states(20);
+    let mut score = f64::NEG_INFINITY;
+    for pass in 0..8 {
+        let old = score;
+        base_blocks[0].update(&tree);
+        score = sweep(&mut tree, &base_blocks);
+        if let Some(other) = nni(&tree, &base_blocks, &mut score) {
+            tree = other;
+        }
+        if pass > 0 && score - old < 1e-4 {
+            break;
+        }
+    }
+    sweep(&mut tree, &base_blocks);
+
+    let mut mix = Block::new(mixture_model, data.clone());
+    if let Some(al) = base_blocks[0].alpha {
+        mix.alpha = Some(al);
+    }
+    if let Some(p) = base_blocks[0].pinv {
+        mix.pinv = Some(p);
+    }
+    if let Some(fr) = &base_blocks[0].freerate {
+        mix.freerate = Some(fr.clone());
+    }
+    mix.update(&tree);
+    let freqs = mix.posterior_site_frequencies(&tree);
+    let mixture_weights = mix
+        .opt_weights
+        .then(|| mix.kernels.iter().map(|&(_, w)| w).collect());
+    PmsfGuide {
+        tree,
+        freqs,
+        alpha: mix.alpha,
+        pinv: mix.pinv,
+        freerate: mix.freerate,
+        mixture_weights,
+    }
+}
+
+const DNA_AUTO: [&str; 6] = ["JC69", "K80", "F81", "HKY85", "TN93", "GTR"];
+const DNA: [&str; 12] = [
+    "JC69", "K80", "F81", "HKY85", "K81", "K81UF", "TN93", "TIM2", "TIM3", "TVM", "SYM", "GTR",
+];
 fn candidates(aa: bool) -> Vec<String> {
-    let bases: &[&str] = if aa { &matrices::AA_AUTO } else { &DNA };
+    let bases: &[&str] = if aa { &matrices::AA_AUTO } else { &DNA_AUTO };
     let freqs: &[&str] = if aa { &["", "+F"] } else { &[""] };
     bases
         .iter()
@@ -66,6 +124,7 @@ pub fn canonical(name: &str) -> Result<String, String> {
     for raw_mod in fields {
         let modifier = match raw_mod.to_ascii_uppercase().as_str() {
             "F" => "F",
+            "FO" => "FO",
             "I" => "I",
             "G4" => "G4",
             "R2" => "R2",
@@ -73,6 +132,9 @@ pub fn canonical(name: &str) -> Result<String, String> {
             "R4" => "R4",
             "C10" => "C10",
             "C20" => "C20",
+            "C60" => "C60",
+            "W" => "W",
+            "PMSF" => "PMSF",
             _ => return Err(format!("invalid modifier in {name}")),
         };
         if !seen.insert(modifier) {
@@ -94,27 +156,49 @@ pub fn canonical(name: &str) -> Result<String, String> {
     if r_mod.is_some() && seen.contains("G4") {
         return Err(format!("cannot combine +G4 and +R in {name}"));
     }
+    if seen.contains("F") && seen.contains("FO") {
+        return Err(format!("cannot combine +F and +FO in {name}"));
+    }
+    if base == "LGWAG" && seen.contains("FO") {
+        return Err(format!("cannot combine LGWAG with +FO in {name}"));
+    }
     if c_mod.is_some() {
         if !matrices::is_protein_base(&base) || base == "LGWAG" {
             return Err(format!(
-                "profile mixture +C10/+C20 requires a single protein matrix in {name}"
+                "profile mixture +C10/+C20/+C60 requires a single protein matrix in {name}"
             ));
         }
-        if seen.contains("F") {
-            return Err(format!("cannot combine +C10/+C20 with +F in {name}"));
+        if seen.contains("F") || seen.contains("FO") {
+            return Err(format!(
+                "cannot combine +C10/+C20/+C60 with +F/+FO in {name}"
+            ));
         }
     }
-    let mut model = if DNA.contains(&base.as_str()) && seen.remove("F") {
+    if seen.contains("W") && c_mod.is_none() && base != "LGWAG" {
+        return Err(format!(
+            "mixture weight optimization +W requires +C10/+C20/+C60 or LGWAG in {name}"
+        ));
+    }
+    if seen.contains("PMSF") && c_mod.is_none() {
+        return Err(format!(
+            "PMSF approximation +PMSF requires +C10/+C20/+C60 in {name}"
+        ));
+    }
+    let mut model = if DNA.contains(&base.as_str()) && (seen.remove("F") || seen.contains("FO")) {
         match base.as_str() {
             "JC69" => "F81",
             "K80" => "HKY85",
+            "K81" => "K81UF",
+            "SYM" => "GTR",
             other => other,
         }
         .to_string()
     } else {
         base
     };
-    for modifier in ["C10", "C20", "F", "I", "G4", "R2", "R3", "R4"] {
+    for modifier in [
+        "C10", "C20", "C60", "W", "F", "FO", "I", "G4", "R2", "R3", "R4", "PMSF",
+    ] {
         if seen.contains(modifier) {
             model.push('+');
             model.push_str(modifier);
@@ -122,24 +206,59 @@ pub fn canonical(name: &str) -> Result<String, String> {
     }
     Ok(model)
 }
+fn auto_criterion(s: &str) -> Option<(bool, &'static str)> {
+    match s {
+        "AUTO-BIC" => Some((false, "BIC")),
+        "AUTO-AIC" => Some((false, "AIC")),
+        "AUTO-AICc" => Some((false, "AICc")),
+        "AUTO-FULL" | "AUTO-FULL-BIC" => Some((true, "BIC")),
+        "AUTO-FULL-AIC" => Some((true, "AIC")),
+        "AUTO-FULL-AICc" => Some((true, "AICc")),
+        _ => None,
+    }
+}
 fn automatic(s: &str) -> bool {
-    matches!(s, "AUTO-BIC" | "AUTO-AIC" | "AUTO-AICc")
+    auto_criterion(s).is_some()
 }
 fn parameters(model: &str) -> usize {
     let base = model.split('+').next().unwrap();
     let n = match base {
-        "F81" => 3,
         "K80" => 1,
+        "K81" => 2,
+        "F81" => 3,
         "HKY85" => 4,
-        "TN93" => 5,
+        "K81UF" | "TN93" | "SYM" => 5,
+        "TIM2" | "TIM3" => 6,
+        "TVM" => 7,
         "GTR" => 8,
         _ => 0,
     };
     let fr = freerate_count(model).map(|k| 2 * k - 2).unwrap_or(0);
-    n + 19 * usize::from(model.contains("+F"))
+    let mix_w = if model.contains("+W") {
+        if model.contains("+C60") {
+            59
+        } else if model.contains("+C20") {
+            19
+        } else if model.contains("+C10") {
+            9
+        } else if base == "LGWAG" {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let aa_freq = if protein(model) && model.split('+').skip(1).any(|m| m == "F" || m == "FO") {
+        19
+    } else {
+        0
+    };
+    n + aa_freq
         + usize::from(model.contains("+I"))
         + usize::from(model.contains("+G4"))
         + fr
+        + mix_w
 }
 
 #[derive(Clone)]
@@ -164,6 +283,8 @@ fn parse(text: &str, n: usize) -> Result<Vec<Part>, String> {
         let mut model = canonical(&model.trim().to_uppercase())?;
         if model == "AUTO-AICC" {
             model = "AUTO-AICc".into();
+        } else if model == "AUTO-FULL-AICC" {
+            model = "AUTO-FULL-AICc".into();
         }
         let name = name.trim();
         let base = model.split('+').next().unwrap();
@@ -220,7 +341,7 @@ fn parse(text: &str, n: usize) -> Result<Vec<Part>, String> {
 /// Classical cyclic Jacobi symmetric eigensolver: guaranteed machine-precision
 /// orthogonality even for extreme profile mixtures (e.g., C10/C20) where QR
 /// deflation in `nalgebra::SymmetricEigen` can lose accuracy.
-fn jacobi_eigen(mut a: Mat<f64>) -> (Mat<f64>, VecD) {
+pub(crate) fn jacobi_eigen(mut a: Mat<f64>) -> (Mat<f64>, VecD) {
     let n = a.nrows();
     let mut v = Mat::identity(n, n);
     let diag_scale = a
@@ -288,6 +409,8 @@ struct Kernel {
     lambda: VecD,
     left_ev_20: Option<[f64; 400]>,
     right_ev_20: Option<[f64; 400]>,
+    left_ev_4: Option<[f64; 16]>,
+    right_ev_4: Option<[f64; 16]>,
 }
 impl Kernel {
     fn new(pi: &[f64], rates: &[f64]) -> Self {
@@ -327,13 +450,52 @@ impl Kernel {
         } else {
             (None, None)
         };
+        let (left_ev_4, right_ev_4) = if n == 4 {
+            let mut left = [0.0; 16];
+            let mut right = [0.0; 16];
+            for k in 0..4 {
+                for i in 0..4 {
+                    left[k * 4 + i] = eigenvectors[(i, k)] / root[i];
+                }
+            }
+            for j in 0..4 {
+                let rj = root[j];
+                for k in 0..4 {
+                    right[j * 4 + k] = eigenvectors[(j, k)] * rj;
+                }
+            }
+            (Some(left), Some(right))
+        } else {
+            (None, None)
+        };
         Self {
             root,
             basis: eigenvectors,
             lambda: eigenvalues,
             left_ev_20,
             right_ev_20,
+            left_ev_4,
+            right_ev_4,
         }
+    }
+    fn projection_4(&self, t: f64) -> [f64; 16] {
+        let left = self.left_ev_4.as_ref().unwrap();
+        let right = self.right_ev_4.as_ref().unwrap();
+        let exp_l: [f64; 4] = std::array::from_fn(|k| (self.lambda[k] * t).exp());
+        let mut out = [0.0; 16];
+        for j in 0..4 {
+            let rj = &right[j * 4..j * 4 + 4];
+            let s0 = rj[0] * exp_l[0];
+            let s1 = rj[1] * exp_l[1];
+            let s2 = rj[2] * exp_l[2];
+            let s3 = rj[3] * exp_l[3];
+            for i in 0..4 {
+                out[j * 4 + i] =
+                    (left[i] * s0 + left[4 + i] * s1 + left[8 + i] * s2 + left[12 + i] * s3)
+                        .max(0.0);
+            }
+        }
+        out
     }
     fn projection_20(&self, t: f64) -> [f64; 400] {
         let left = self.left_ev_20.as_ref().unwrap();
@@ -378,6 +540,8 @@ struct Block {
     tips: Vec<u32>,
     kernels: Vec<(Kernel, f64)>,
     mixture: Option<&'static str>,
+    opt_weights: bool,
+    opt_freqs: bool,
     pi: Vec<f64>,
     rates: Vec<f64>,
     groups: Vec<Vec<usize>>,
@@ -399,7 +563,7 @@ fn init_freerate(k: usize) -> Vec<(f64, f64)> {
     normalize_freerate(&mut cats);
     cats
 }
-fn normalize_freerate(cats: &mut [(f64, f64)]) {
+pub(crate) fn normalize_freerate(cats: &mut [(f64, f64)]) {
     for (r, w) in cats.iter_mut() {
         *r = r.clamp(1e-4, 100.0);
         *w = w.clamp(1e-4, 1.0);
@@ -437,6 +601,8 @@ impl Block {
             let k_wag = wag.kernels.remove(0).0;
             lg.kernels = vec![(k_lg, 0.5), (k_wag, 0.5)];
             lg.mixture = Some("LG:0.5,WAG:0.5");
+            lg.opt_weights = model.contains("+W");
+            lg.opt_freqs = false;
             return lg;
         }
         let (mut pi, rates) = if let Some((pi, r)) = matrices::load_table(name) {
@@ -449,14 +615,20 @@ impl Block {
                 vec![1.; 6],
             )
         };
-        // Lower triangle: AC, AG, CG, AT, CT, GT.
+        // Lower triangle: 0=AC, 1=AG, 2=CG, 3=AT, 4=CT, 5=GT (= 1.0 reference).
         let groups = match name {
             "K80" | "HKY85" => vec![vec![1, 4]],
+            "K81" | "K81UF" => vec![vec![1, 4], vec![2, 3]],
             "TN93" => vec![vec![1], vec![4]],
-            "GTR" => (0..5).map(|i| vec![i]).collect(),
+            "TIM2" => vec![vec![0, 3], vec![1], vec![4]],
+            "TIM3" => vec![vec![0, 2], vec![1], vec![4]],
+            "TVM" => vec![vec![0], vec![3], vec![2], vec![1, 4]],
+            "SYM" | "GTR" => (0..5).map(|i| vec![i]).collect(),
             _ => vec![],
         };
-        let profile_mix = if model.contains("+C20") {
+        let profile_mix = if model.contains("+C60") {
+            Some("C60")
+        } else if model.contains("+C20") {
             Some("C20")
         } else if model.contains("+C10") {
             Some("C10")
@@ -521,6 +693,8 @@ impl Block {
             concurrent_starts: 1,
             kernels,
             mixture,
+            opt_weights: model.contains("+W"),
+            opt_freqs: model.split('+').skip(1).any(|m| m == "FO"),
             data,
             tips,
             pi,
@@ -797,6 +971,32 @@ impl Pruning<'_> {
             }
             return out;
         }
+        if self.kernel.left_ev_4.is_some() && !cfg!(feature = "reference") {
+            let p = self.kernel.projection_4(length * self.rate);
+            let mut out = Mat::zeros(4, m);
+            let out_cols = out.as_mut_slice().as_chunks_mut::<4>().0;
+            if let Some(x) = child {
+                let x_cols = x.as_slice().as_chunks::<4>().0;
+                crate::simd::dna_mat_mul_4(&p, x_cols, out_cols);
+            } else {
+                let lut: [[f64; 4]; 16] = std::array::from_fn(|mask| {
+                    let mut v = [0.0; 4];
+                    for k in 0..4 {
+                        if mask & (1 << k) != 0 {
+                            for i in 0..4 {
+                                v[i] += p[k * 4 + i];
+                            }
+                        }
+                    }
+                    v
+                });
+                let tip_row = &self.block.tips[v * m..(v + 1) * m];
+                for (dst, &mask) in out_cols.iter_mut().zip(tip_row) {
+                    *dst = lut[(mask & 15) as usize];
+                }
+            }
+            return out;
+        }
         let p = self.kernel.projection(length * self.rate);
         if let Some(x) = child {
             return p * x;
@@ -847,6 +1047,51 @@ impl Pruning<'_> {
             }
         }
     }
+    fn normalize_lazy(x: &mut Mat<f64>, logs: &mut [f64]) {
+        if x.nrows() == 20 {
+            for (col, s) in x
+                .as_mut_slice()
+                .as_chunks_mut::<20>()
+                .0
+                .iter_mut()
+                .zip(logs)
+            {
+                let mut maxima = [0.0_f64; 4];
+                for chunk in col.as_chunks::<4>().0 {
+                    for i in 0..4 {
+                        maxima[i] = maxima[i].max(chunk[i]);
+                    }
+                }
+                let mut v = maxima[0].max(maxima[1]).max(maxima[2].max(maxima[3]));
+                if v > 0.0 && v < crate::simd::SCALE_THRESHOLD {
+                    while v < crate::simd::SCALE_THRESHOLD {
+                        for val in col.iter_mut() {
+                            *val *= crate::simd::SCALE_UP;
+                        }
+                        v *= crate::simd::SCALE_UP;
+                        *s -= crate::simd::LOG_SCALE_UP;
+                    }
+                }
+            }
+            return;
+        }
+        if x.nrows() == 4 {
+            for (col, s) in x.as_mut_slice().as_chunks_mut::<4>().0.iter_mut().zip(logs) {
+                let mut v = col[0].max(col[1]).max(col[2].max(col[3]));
+                if v > 0.0 && v < crate::simd::SCALE_THRESHOLD {
+                    while v < crate::simd::SCALE_THRESHOLD {
+                        for val in col.iter_mut() {
+                            *val *= crate::simd::SCALE_UP;
+                        }
+                        v *= crate::simd::SCALE_UP;
+                        *s -= crate::simd::LOG_SCALE_UP;
+                    }
+                }
+            }
+            return;
+        }
+        Self::normalize(x, logs);
+    }
     fn plain(&mut self, u: usize, parent: usize) -> Mat<f64> {
         let m = self.block.data.columns.len();
         if u < self.tree.n {
@@ -876,7 +1121,7 @@ impl Pruning<'_> {
                     x.as_mut_slice(),
                 );
             }
-            Self::normalize(&mut x, self.scale);
+            Self::normalize_lazy(&mut x, self.scale);
             return x;
         }
         let mut x = Mat::from_element(self.block.pi.len(), m, 1.);
@@ -884,7 +1129,11 @@ impl Pruning<'_> {
             let child = (v >= self.tree.n).then(|| self.plain(v, u));
             x.component_mul_assign(&self.project(v, length, child.as_ref()));
         }
-        Self::normalize(&mut x, self.scale);
+        if cfg!(feature = "reference") {
+            Self::normalize(&mut x, self.scale);
+        } else {
+            Self::normalize_lazy(&mut x, self.scale);
+        }
         x
     }
     // A missing value is a checkpoint gap, never a missing dependency:
@@ -945,7 +1194,7 @@ impl Pruning<'_> {
                     }
                 });
             }
-            Self::normalize(&mut profile, &mut logs);
+            Self::normalize_lazy(&mut profile, &mut logs);
             return Scaled { profile, logs };
         }
         let [mut profile, right] = children.map(|(v, length)| {
@@ -969,7 +1218,11 @@ impl Pruning<'_> {
             self.project(v, length, Some(&child.profile))
         });
         profile.component_mul_assign(&right);
-        Self::normalize(&mut profile, &mut logs);
+        if cfg!(feature = "reference") {
+            Self::normalize(&mut profile, &mut logs);
+        } else {
+            Self::normalize_lazy(&mut profile, &mut logs);
+        }
         Scaled { profile, logs }
     }
 
@@ -1430,6 +1683,25 @@ impl Block {
                     }
                     continue;
                 }
+                if c.coeff.nrows() == 4 {
+                    let f0: [f64; 4] = std::array::from_fn(|i| (lambda[i] * x * c.rate).exp());
+                    let f1: [f64; 4] = std::array::from_fn(|i| f0[i] * lambda[i] * c.rate);
+                    let f2: [f64; 4] = std::array::from_fn(|i| f1[i] * lambda[i] * c.rate);
+                    let cols = c.coeff.as_slice().as_chunks::<4>().0;
+                    if !crate::simd::dna_edge_derivs(
+                        cols,
+                        &f0,
+                        &f1,
+                        &f2,
+                        &c.scale,
+                        &mut p[..len],
+                        &mut d[..len],
+                        &mut h[..len],
+                    ) {
+                        return None;
+                    }
+                    continue;
+                }
                 let mut factor = lambda.map(|v| (v * x * c.rate).exp());
                 let mut valid = true;
                 class_dots(&c.coeff, &factor, |j, v| {
@@ -1525,67 +1797,387 @@ impl Block {
         }
         total
     }
-    fn update(&mut self, t: &Tree) {
-        for group in self.groups.clone() {
-            let mut cand = self.rates.clone();
-            let best = maximize(cand[group[0]], 0.01, 100., |v| {
-                let mut r = self.rates.clone();
-                for &i in &group {
-                    r[i] = v;
+    /// EM optimization of mixture component weights on a fixed tree:
+    /// computes per-component site log-likelihoods once in parallel, then runs
+    /// closed-form EM updates in memory until convergence.
+    fn kernel_site_log_likelihoods(&self, t: &Tree) -> Vec<Vec<f64>> {
+        let k_count = self.kernels.len();
+        let [a, b] = t.edges[0].ends;
+        let length = t.edges[0].length;
+        let links = adjacency(t);
+        let pinv = self.pinv.unwrap_or(0.0);
+        let var = 1.0 - pinv;
+        let base_rates: Vec<(f64, f64)> = if let Some(fr) = &self.freerate {
+            fr.iter().map(|&(r, w)| (r / var, w * var)).collect()
+        } else if let Some(al) = self.alpha {
+            let means = crate::ml::gamma_means(al);
+            let w = var / 4.0;
+            means.into_iter().map(|r| (r / var, w)).collect()
+        } else {
+            vec![(1.0 / var, var)]
+        };
+        let part_rate = self.part_rate;
+        let m = self.data.columns.len();
+        let n_states = self.pi.len();
+
+        // Compute per-kernel marginal site log-likelihood log P(site j | kernel k) (without w_k).
+        let eval_kernel = |k_idx: usize| -> Vec<f64> {
+            let kernel = &self.kernels[k_idx].0;
+            let pi_k: Vec<f64> = kernel.root.iter().map(|&r| r * r).collect();
+            let mut rate_logs: Vec<Vec<f64>> = Vec::with_capacity(base_rates.len());
+            for &(r, rw) in &base_rates {
+                let mut scale = vec![rw.ln(); m];
+                let mut pruning = Pruning {
+                    block: self,
+                    kernel,
+                    tree: t,
+                    links: &links,
+                    rate: r * part_rate,
+                    scale: &mut scale,
+                };
+                let xa = pruning.plain(a, b);
+                let xb_raw = (b >= t.n).then(|| pruning.plain(b, a));
+                let xb = pruning.project(b, length, xb_raw.as_ref());
+                let mut logs = Vec::with_capacity(m);
+                for (j, &s) in scale.iter().enumerate() {
+                    let mut sum = 0.0;
+                    for i in 0..n_states {
+                        sum += pi_k[i] * xa[(i, j)] * xb[(i, j)];
+                    }
+                    logs.push(s + sum.max(0.0).ln());
                 }
-                self.kernels[0].0 = Kernel::new(&self.pi, &r);
-                self.score(t)
-            });
-            for i in group {
-                cand[i] = best;
+                rate_logs.push(logs);
             }
-            self.kernels[0].0 = Kernel::new(&self.pi, &cand);
-            self.rates = cand;
+            // Combine rate classes + component-specific invariant contribution into log L_{k,j}.
+            let mut out = Vec::with_capacity(m);
+            for (j, (col, _)) in self.data.columns.iter().enumerate() {
+                let inv_log = if pinv > 0.0 {
+                    let shared = col.iter().fold(u32::MAX, |acc, &mask| acc & mask);
+                    let p_inv: f64 = pi_k
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| shared & (1 << i) != 0)
+                        .map(|(_, &p)| p)
+                        .sum();
+                    if p_inv > 0.0 {
+                        (pinv * p_inv).ln()
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let mx = rate_logs.iter().fold(inv_log, |acc, v| acc.max(v[j]));
+                if !mx.is_finite() {
+                    out.push(f64::NEG_INFINITY);
+                    continue;
+                }
+                let mut sum = (inv_log - mx).exp();
+                for v in &rate_logs {
+                    sum += (v[j] - mx).exp();
+                }
+                out.push(mx + sum.ln());
+            }
+            out
+        };
+
+        if k_count > 1 && rayon::current_num_threads() > 1 {
+            (0..k_count).into_par_iter().map(eval_kernel).collect()
+        } else {
+            (0..k_count).map(eval_kernel).collect()
         }
-        if let Some(a) = self.alpha {
-            let best = maximize(a, 0.1, 50., |v| {
-                self.alpha = Some(v);
-                self.score(t)
-            });
-            self.alpha = Some(best);
+    }
+
+    pub(crate) fn posterior_site_frequencies(&self, t: &Tree) -> Vec<[f64; 20]> {
+        let comp_ll = self.kernel_site_log_likelihoods(t);
+        let k_count = self.kernels.len();
+        let m = self.data.columns.len();
+        let log_w: Vec<f64> = self
+            .kernels
+            .iter()
+            .map(|&(_, w)| w.max(1e-12).ln())
+            .collect();
+        let pis: Vec<[f64; 20]> = self
+            .kernels
+            .iter()
+            .map(|(kern, _)| std::array::from_fn(|i| kern.root[i] * kern.root[i]))
+            .collect();
+        let mut out = Vec::with_capacity(m);
+        for j in 0..m {
+            let mut mx = f64::NEG_INFINITY;
+            for k in 0..k_count {
+                let v = log_w[k] + comp_ll[k][j];
+                if v > mx {
+                    mx = v;
+                }
+            }
+            let mut freq = [0.0_f64; 20];
+            if mx.is_finite() {
+                let mut denom = 0.0;
+                for k in 0..k_count {
+                    let post = (log_w[k] + comp_ll[k][j] - mx).exp();
+                    denom += post;
+                    for i in 0..20 {
+                        freq[i] += post * pis[k][i];
+                    }
+                }
+                if denom > 0.0 {
+                    for f in &mut freq {
+                        *f = (*f / denom).max(1e-6);
+                    }
+                } else {
+                    freq = [0.05; 20];
+                }
+            } else {
+                freq = [0.05; 20];
+            }
+            let s: f64 = freq.iter().sum();
+            for f in &mut freq {
+                *f /= s;
+            }
+            out.push(freq);
         }
-        if let Some(mut cats) = self.freerate.clone() {
-            let k = cats.len();
-            // Coordinate ascent over relative category rates and weights with renormalization.
-            for idx in 0..k {
-                let base_r = cats[idx].0.max(1e-3);
-                let best_r = maximize(base_r, 1e-3, 50.0, |v| {
-                    let mut trial = cats.clone();
-                    trial[idx].0 = v;
-                    normalize_freerate(&mut trial);
-                    self.freerate = Some(trial);
+        out
+    }
+
+    fn optimize_mixture_weights(&mut self, t: &Tree) {
+        let k_count = self.kernels.len();
+        if k_count <= 1 {
+            return;
+        }
+        let n_states = self.pi.len();
+        let comp_ll = self.kernel_site_log_likelihoods(t);
+
+        let mut weights: Vec<f64> = self.kernels.iter().map(|&(_, w)| w.max(1e-6)).collect();
+        let mut next_w = vec![0.0; k_count];
+        let total_sites: f64 = self.data.columns.iter().map(|(_, w)| *w as f64).sum();
+        for _ in 0..50 {
+            next_w.fill(0.0);
+            let log_w: Vec<f64> = weights.iter().map(|&w| w.ln()).collect();
+            for (j, (_, site_w)) in self.data.columns.iter().enumerate() {
+                let mut mx = f64::NEG_INFINITY;
+                for k in 0..k_count {
+                    let v = log_w[k] + comp_ll[k][j];
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                if !mx.is_finite() {
+                    continue;
+                }
+                let mut denom = 0.0;
+                for k in 0..k_count {
+                    denom += (log_w[k] + comp_ll[k][j] - mx).exp();
+                }
+                if denom > 0.0 {
+                    let scale_j = (*site_w as f64) / denom;
+                    for k in 0..k_count {
+                        next_w[k] += scale_j * (log_w[k] + comp_ll[k][j] - mx).exp();
+                    }
+                }
+            }
+            let mut sum = 0.0;
+            for w in &mut next_w {
+                *w = (*w / total_sites).max(1e-6);
+                sum += *w;
+            }
+            let mut max_diff = 0.0_f64;
+            for (old, new) in weights.iter_mut().zip(&next_w) {
+                let norm = *new / sum;
+                max_diff = max_diff.max((*old - norm).abs());
+                *old = norm;
+            }
+            if max_diff < 1e-7 {
+                break;
+            }
+        }
+        // Apply updated weights and recompute weighted equilibrium pi and invariant probabilities.
+        self.pi.fill(0.0);
+        for ((k, w_slot), &w) in self.kernels.iter_mut().zip(&weights) {
+            *w_slot = w;
+            for i in 0..n_states {
+                self.pi[i] += w * k.root[i] * k.root[i];
+            }
+        }
+        let pi_sum: f64 = self.pi.iter().sum();
+        for p in &mut self.pi {
+            *p /= pi_sum;
+        }
+        for (j, (col, _)) in self.data.columns.iter().enumerate() {
+            let shared = col.iter().fold(u32::MAX, |acc, &mask| acc & mask);
+            self.invariant[j] = self
+                .pi
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| shared & (1 << i) != 0)
+                .map(|(_, &p)| p)
+                .sum();
+        }
+    }
+
+    fn from_dna_model(model: &str, data: Patterns, m: &crate::ml::Model) -> Self {
+        let mut blk = Self::new(model, data);
+        blk.pi = m.pi.as_slice().to_vec();
+        // ml::Model stores upper-triangle order [AC, AG, AT, CG, CT, GT],
+        // whereas linked::Kernel uses lower-triangle order [AC, AG, CG, AT, CT, GT].
+        blk.rates = vec![
+            m.rates[0], m.rates[1], m.rates[3], m.rates[2], m.rates[4], m.rates[5],
+        ];
+        blk.alpha = m.alpha;
+        blk.pinv = m.pinv;
+        blk.rebuild_single_kernel();
+        blk
+    }
+
+    fn rebuild_single_kernel(&mut self) {
+        self.kernels[0].0 = Kernel::new(&self.pi, &self.rates);
+        for (j, (col, _)) in self.data.columns.iter().enumerate() {
+            let shared = col.iter().fold(u32::MAX, |acc, &mask| acc & mask);
+            self.invariant[j] = self
+                .pi
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| shared & (1 << i) != 0)
+                .map(|(_, &p)| p)
+                .sum();
+        }
+    }
+
+    fn set_freq_state(&mut self, k: usize, val: f64) {
+        let clamped = val.clamp(1e-4, 0.999);
+        let old_other = (1.0 - self.pi[k]).max(1e-9);
+        let ratio = (1.0 - clamped) / old_other;
+        for (i, p) in self.pi.iter_mut().enumerate() {
+            if i == k {
+                *p = clamped;
+            } else {
+                *p = (*p * ratio).max(1e-4);
+            }
+        }
+        let sum: f64 = self.pi.iter().sum();
+        for p in &mut self.pi {
+            *p /= sum;
+        }
+        self.rebuild_single_kernel();
+    }
+
+    fn update(&mut self, t: &Tree) {
+        if self.opt_weights && self.kernels.len() > 1 {
+            self.optimize_mixture_weights(t);
+        }
+        let max_cycles = if self.groups.len() >= 3 || self.opt_freqs {
+            2
+        } else {
+            1
+        };
+        let mut cur = if max_cycles > 1 {
+            self.score(t)
+        } else {
+            f64::NEG_INFINITY
+        };
+        for _ in 0..max_cycles {
+            let before = cur;
+            for group in self.groups.clone() {
+                let mut cand = self.rates.clone();
+                let best = maximize_local(cand[group[0]], 0.01, 100., 2e-4, 16, |v| {
+                    let mut r = self.rates.clone();
+                    for &i in &group {
+                        r[i] = v;
+                    }
+                    self.kernels[0].0 = Kernel::new(&self.pi, &r);
                     self.score(t)
                 });
-                cats[idx].0 = best_r;
-                normalize_freerate(&mut cats);
+                for i in group {
+                    cand[i] = best;
+                }
+                self.kernels[0].0 = Kernel::new(&self.pi, &cand);
+                self.rates = cand;
             }
-            for idx in 0..k {
-                let base_w = cats[idx].1.max(1e-3);
-                let best_w = maximize(base_w, 1e-3, 0.99, |v| {
-                    let mut trial = cats.clone();
-                    trial[idx].1 = v;
-                    normalize_freerate(&mut trial);
-                    self.freerate = Some(trial);
+            if self.groups.len() >= 2 {
+                // Jointly rescale all free rate groups relative to the fixed reference rate(s).
+                let base_rates = self.rates.clone();
+                let groups = self.groups.clone();
+                let best_s = maximize_local(1.0, 0.02, 50.0, 2e-4, 16, |s| {
+                    let mut r = base_rates.clone();
+                    for g in &groups {
+                        for &idx in g {
+                            r[idx] = (r[idx] * s).clamp(1e-3, 100.0);
+                        }
+                    }
+                    self.kernels[0].0 = Kernel::new(&self.pi, &r);
                     self.score(t)
                 });
-                cats[idx].1 = best_w;
-                normalize_freerate(&mut cats);
+                for g in &groups {
+                    for &idx in g {
+                        self.rates[idx] = (self.rates[idx] * best_s).clamp(1e-3, 100.0);
+                    }
+                }
+                self.kernels[0].0 = Kernel::new(&self.pi, &self.rates);
             }
-            cats.sort_by(|a, b| a.0.total_cmp(&b.0));
-            self.freerate = Some(cats);
-        }
-        if let Some(p) = self.pinv {
-            let mut score = |v| {
-                self.pinv = Some(v);
-                self.score(t)
-            };
-            let best = maximize(p.max(1e-6), 1e-6, 0.99, &mut score);
-            self.pinv = Some(if score(0.) >= score(best) { 0. } else { best });
+            if self.opt_freqs && self.kernels.len() == 1 {
+                let n_states = self.pi.len();
+                for k in 0..n_states {
+                    let x = self.pi[k];
+                    let mut trial = self.clone();
+                    let opt = maximize_local(x, 1e-4, 0.98, 2e-4, 16, |v| {
+                        trial.pi.clone_from(&self.pi);
+                        trial.set_freq_state(k, v);
+                        trial.score(t)
+                    });
+                    self.set_freq_state(k, opt);
+                }
+            }
+            if let Some(a) = self.alpha {
+                let best = maximize_local(a, 0.1, 50., 2e-4, 16, |v| {
+                    self.alpha = Some(v);
+                    self.score(t)
+                });
+                self.alpha = Some(best);
+            }
+            if let Some(mut cats) = self.freerate.clone() {
+                let k = cats.len();
+                // Coordinate ascent over relative category rates and weights with renormalization.
+                for idx in 0..k {
+                    let base_r = cats[idx].0.max(1e-3);
+                    let best_r = maximize_local(base_r, 1e-3, 50.0, 2e-4, 16, |v| {
+                        let mut trial = cats.clone();
+                        trial[idx].0 = v;
+                        normalize_freerate(&mut trial);
+                        self.freerate = Some(trial);
+                        self.score(t)
+                    });
+                    cats[idx].0 = best_r;
+                    normalize_freerate(&mut cats);
+                }
+                for idx in 0..k {
+                    let base_w = cats[idx].1.max(1e-3);
+                    let best_w = maximize_local(base_w, 1e-3, 0.99, 2e-4, 16, |v| {
+                        let mut trial = cats.clone();
+                        trial[idx].1 = v;
+                        normalize_freerate(&mut trial);
+                        self.freerate = Some(trial);
+                        self.score(t)
+                    });
+                    cats[idx].1 = best_w;
+                    normalize_freerate(&mut cats);
+                }
+                cats.sort_by(|a, b| a.0.total_cmp(&b.0));
+                self.freerate = Some(cats);
+            }
+            if let Some(p) = self.pinv {
+                let mut score = |v| {
+                    self.pinv = Some(v);
+                    self.score(t)
+                };
+                let best = maximize_local(p.max(1e-6), 1e-6, 0.99, 2e-4, 16, &mut score);
+                self.pinv = Some(if score(0.) >= score(best) { 0. } else { best });
+            }
+            if max_cycles > 1 {
+                cur = self.score(t);
+                if cur - before < 5e-3 {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1650,7 +2242,7 @@ fn optimize_with_links(
     let f = |x| blocks.iter().zip(&terms).map(|(b, c)| b.eval(c, x)).sum();
     let initial = t.edges[e].length;
     let protein = blocks.iter().all(|b| b.pi.len() == 20);
-    let fitted = if !cfg!(feature = "reference") && protein {
+    let fitted = if !cfg!(feature = "reference") {
         newton_edge(initial, |x| {
             let mut total = [0.; 3];
             for (b, c) in blocks.iter().zip(&terms) {
@@ -1945,7 +2537,10 @@ fn polish(tree: &mut Tree, b: &[Block], score: &mut f64) {
 // then re-fit all seven edges and recompute likelihood from scratch.
 fn paired_protein(tree: &Tree, blocks: &[Block], score: f64) -> Option<(Tree, f64)> {
     let moves = tree.pair_moves(if tree.n >= 1000 { 16 } else { usize::MAX });
-    let workers = ranking_workers(blocks, 4);
+    let available = cache_budget_mib(2) as u128 * 1024 * 1024 / blocks[0].concurrent_starts as u128;
+    let workers = ranking_workers(blocks, usize::MAX)
+        .min((available / cache_bytes(blocks).max(1)).max(1) as usize)
+        .min(moves.len().max(1));
     let span = moves.len().div_ceil(workers).max(1);
     let mut ranked: Vec<_> = moves
         .par_chunks(span)
@@ -2045,7 +2640,10 @@ struct SprWorkspace {
 impl SprWorkspace {
     fn new(blocks: &[Block]) -> Self {
         let bytes = cache_bytes(blocks).max(1);
-        let workers = ranking_workers(blocks, 4).min(((256 * 1024 * 1024 / bytes).max(1)) as usize);
+        let available =
+            cache_budget_mib(2) as u128 * 1024 * 1024 / blocks[0].concurrent_starts as u128;
+        let workers =
+            ranking_workers(blocks, usize::MAX).min(((available / bytes).max(1)) as usize);
         Self {
             slots: (0..workers).map(|_| cache(blocks, workers)).collect(),
         }
@@ -2086,7 +2684,7 @@ impl SprWorkspace {
 // Canonical rooted encoding of an unrooted labelled binary tree. Root
 // on tip zero and order sibling subtrees by their minimum tip. A token
 // n marks a fork, so neither branch lengths nor node IDs affect the key.
-fn topology_key(tree: &Tree) -> Vec<usize> {
+pub(crate) fn topology_key(tree: &Tree) -> Vec<usize> {
     let n = tree.n;
     let links = adjacency(tree);
     let mut parent = vec![usize::MAX; 2 * n - 2];
@@ -2311,31 +2909,41 @@ fn adaptive_spr(tree: &mut Tree, b: &[Block], score: &mut f64) {
     }
 }
 
-/// Iterated multi-radius SPR + batch-NNI polishing for short, noisy multi-taxon
-/// protein domains (e.g. Pfam domains with many taxa and <= 400 unique patterns)
-/// where shallow 8-round SPR leaves substantial likelihood on the table.
+/// Iterated wide-radius lazy SPR + stochastic NNI ratchet escape for short, noisy
+/// multi-taxon protein domains (e.g. Pfam domains with many taxa and <= 400 unique
+/// patterns) where shallow SPR leaves substantial likelihood on the table.
 fn deep_protein_spr(tree: &mut Tree, b: &mut [Block], score: &mut f64, seed: u64) {
-    const BANDS: [(usize, usize); 3] = [(2, 4), (2, 8), (5, 16)];
+    const BANDS: [(usize, usize); 3] = [(2, 4), (5, 10), (11, 24)];
     let mut rng = StdRng::seed_from_u64(seed);
-    for cycle in 0..2 {
-        let start_score = *score;
+    let run_spr_cycle = |tree: &mut Tree,
+                         b: &mut [Block],
+                         score: &mut f64,
+                         rng: &mut StdRng,
+                         limit: usize,
+                         max_steps: usize|
+     -> usize {
         let mut workspace = SprWorkspace::new(b);
         let mut band = 0usize;
         let mut accepted = 0usize;
-        for _ in 0..28 {
+        for _ in 0..max_steps {
             if band >= BANDS.len() {
                 break;
             }
             let (lo, hi) = BANDS[band];
-            let mut trials = tree.spr_band(lo, hi, 384, &mut rng);
+            let mut trials = tree.spr_band(lo, hi, limit, rng);
+            if trials.is_empty() {
+                band += 1;
+                continue;
+            }
             let estimates = workspace.rank(b, &mut trials);
+            let cutoff = *score - 4.0;
             let mut order: Vec<usize> = (0..estimates.len())
-                .filter(|&i| estimates[i].is_finite())
+                .filter(|&i| estimates[i].is_finite() && estimates[i] >= cutoff)
                 .collect();
             order.sort_by(|&i, &j| estimates[j].total_cmp(&estimates[i]));
             let mut best: Option<(Tree, f64)> = None;
             let mut high = *score;
-            for idx in order.into_iter().take(12) {
+            for idx in order.into_iter().take(20) {
                 let (trial, cut) = &mut trials[idx];
                 workspace.refit(b, trial, *cut);
                 let value: f64 = b.iter().map(|x| x.score(trial)).sum();
@@ -2348,14 +2956,20 @@ fn deep_protein_spr(tree: &mut Tree, b: &mut [Block], score: &mut f64, seed: u64
                 *tree = winner;
                 *score = value;
                 accepted += 1;
-                polish(tree, b, score);
+                if accepted.is_multiple_of(3) {
+                    polish(tree, b, score);
+                }
                 band = 0;
             } else {
+                if accepted > 0 && band == 0 {
+                    polish(tree, b, score);
+                }
                 band += 1;
             }
         }
         drop(workspace);
         if accepted > 0 {
+            polish(tree, b, score);
             for x in b.iter_mut() {
                 x.update(tree);
             }
@@ -2367,8 +2981,49 @@ fn deep_protein_spr(tree: &mut Tree, b: &mut [Block], score: &mut f64, seed: u64
                 *score = exact;
             }
         }
-        if cycle == 0 && *score - start_score < 1.0 {
+        accepted
+    };
+
+    // Phase A: Wide-radius lazy SPR cycles until convergence.
+    for _ in 0..4 {
+        let start_score = *score;
+        let accepted = run_spr_cycle(tree, b, score, &mut rng, 1536, 60);
+        if accepted == 0 || *score - start_score < 0.5 {
             break;
+        }
+    }
+
+    // Phase B: Stochastic NNI perturbation ratchet (3 escape rounds) to jump local valleys.
+    let k_pert = (tree.n / 5).clamp(4, 16);
+    for _ in 0..3 {
+        let mut trial = tree.clone();
+        let internal = dfs_internal_edges(&trial);
+        if internal.is_empty() {
+            break;
+        }
+        for _ in 0..k_pert {
+            let e = internal[rng.gen_range(0..internal.len())];
+            let mut alts = trial.around(e);
+            if !alts.is_empty() {
+                let pick = rng.gen_range(0..alts.len());
+                let (mut next, _) = alts.swap_remove(pick);
+                if next.edges[e].length < 1e-4 {
+                    next.edges[e].length = 0.005;
+                }
+                trial = next;
+            }
+        }
+        sweep(&mut trial, b);
+        let mut t_score: f64 = b.iter().map(|x| x.score(&trial)).sum();
+        polish(&mut trial, b, &mut t_score);
+        let mut tb = b.to_vec();
+        run_spr_cycle(&mut trial, &mut tb, &mut t_score, &mut rng, 768, 24);
+        if t_score.is_finite() && t_score > *score + 1e-4 {
+            *tree = trial;
+            b.clone_from_slice(&tb);
+            *score = t_score;
+            // Polish the newly discovered better basin.
+            run_spr_cycle(tree, b, score, &mut rng, 1536, 30);
         }
     }
 }
@@ -2401,10 +3056,10 @@ fn blocks(a: &Alignment, parts: &[Part], rep: u64) -> Vec<Block> {
 }
 
 fn start_width(count: usize, threads: usize, bytes: u128) -> usize {
-    let workers = threads.min(4);
-    let per_start = bytes.max(1) * workers as u128;
-    let budget = (256 * 1024 * 1024 / per_start).max(1) as usize;
-    count.min(threads).min(4).min(budget)
+    let budget_bytes = cache_budget_mib(2) as u128 * 1024 * 1024;
+    let per_start = bytes.max(1).saturating_mul(2);
+    let budget = (budget_bytes / per_start).max(1) as usize;
+    count.min(threads).min(budget).max(1)
 }
 
 fn optimize_part_rates(t: &mut Tree, blocks: &mut [Block]) {
@@ -2460,15 +3115,29 @@ fn search_record(
     finalists: &mut Vec<(Tree, Vec<Block>, f64)>,
 ) -> Result<(Tree, Vec<Block>, Vec<f64>), String> {
     let input = blocks(a, parts, rep);
+    let user_start = if rep == 0 {
+        if let Some(ref tree_path) = args.tree {
+            let text = fs::read_to_string(tree_path)
+                .map_err(|e| format!("failed to read --tree '{tree_path}': {e}"))?;
+            Some(Tree::from_newick(&text, &a.names)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let joined = Patterns {
         columns: input.iter().flat_map(|b| b.data.columns.clone()).collect(),
         n: a.names.len(),
     };
-    let nj = joined.start_states(input[0].pi.len());
+    let base_tree = user_start.unwrap_or_else(|| joined.start_states(input[0].pi.len()));
+    let seed_mix = args.seed.map_or(rep, |s| s ^ rep.rotate_left(13));
     let starts = if args.search == "SPR" && input.iter().all(|block| block.pi.len() == 20) {
-        protein_starts(nj, args.starts, rep)
+        protein_starts(base_tree, args.starts, seed_mix)
+    } else if let Some(s) = args.seed {
+        base_tree.starts_seeded(args.starts, s ^ rep)
     } else {
-        nj.starts(args.starts)
+        base_tree.starts(args.starts)
     };
     drop(joined);
     // Bound concurrently resident profile arrays. Use the existing Rayon
@@ -2629,6 +3298,615 @@ fn outer_width(jobs: usize, bytes: u128) -> usize {
     jobs.min(threads).min(budget).max(1)
 }
 
+/// Build a fast NJ+NNI guide tree under a standard baseline model (`LG+G4` or `GTR+G4`).
+fn build_guide_tree(a: &Alignment, aa: bool) -> Tree {
+    let data = a.patterns(0);
+    let mut tree = data.start_states(if aa { 20 } else { 4 });
+    let mut base = Block::new(if aa { "LG+G4" } else { "GTR+G4" }, data);
+    for pass in 0..3 {
+        base.update(&tree);
+        let mut score = sweep(&mut tree, std::slice::from_ref(&base));
+        if let Some(better) = nni(&tree, std::slice::from_ref(&base), &mut score) {
+            tree = better;
+        } else if pass > 0 {
+            break;
+        }
+    }
+    sweep(&mut tree, std::slice::from_ref(&base));
+    tree
+}
+
+/// Evaluate a single candidate model on a fixed guide tree topology (optimizing
+/// model parameters and branch lengths, like IQ-TREE ModelFinder).
+fn eval_on_guide(guide: &Tree, model_name: &str, data: &Patterns) -> Result<f64, String> {
+    let mut block = Block::new(model_name, data.clone());
+    let mut tree = guide.clone();
+    let has_opt_params = block.alpha.is_some()
+        || block.freerate.is_some()
+        || block.pinv.is_some()
+        || block.opt_freqs
+        || !block.groups.is_empty();
+    let rounds = if has_opt_params { 2 } else { 1 };
+    for _ in 0..rounds {
+        block.update(&tree);
+        sweep(&mut tree, std::slice::from_ref(&block));
+    }
+    if block.alpha.is_some() && block.pinv.is_some() {
+        refine_rates(&mut tree, std::slice::from_mut(&mut block));
+    }
+    let score = block.score(&tree);
+    if !score.is_finite() {
+        return Err(format!("non-finite likelihood for {model_name}"));
+    }
+    Ok(score)
+}
+
+fn eval_guide_batch(
+    guide: &Tree,
+    models: &[String],
+    data: &Patterns,
+    sample_bytes: u128,
+) -> Result<Vec<(String, f64)>, String> {
+    let width = outer_width(models.len(), sample_bytes.saturating_mul(2));
+    let mut out = Vec::with_capacity(models.len());
+    let mut iter = models.iter();
+    while iter.len() > 0 {
+        let batch: Vec<&String> = iter.by_ref().take(width).collect();
+        let results: Vec<Result<(String, f64), String>> = if batch.len() == 1 {
+            batch
+                .into_iter()
+                .map(|m| Ok((m.clone(), eval_on_guide(guide, m, data)?)))
+                .collect()
+        } else {
+            batch
+                .into_par_iter()
+                .map(|m| Ok((m.clone(), eval_on_guide(guide, m, data)?)))
+                .collect()
+        };
+        for item in results {
+            out.push(item?);
+        }
+    }
+    Ok(out)
+}
+
+/// Fast two-stage ModelFinder-style selection across all empirical protein matrices
+/// (LG, WAG, POISSON, LGWAG, JTT, VT, MTREV, CPREV, Q.PFAM), FreeRate (+R2..+R4),
+/// and site-heterogeneous profile mixtures (+C10, +C20), or all 6 DNA models + FreeRate.
+fn select_full(
+    a: &Alignment,
+    parts: &mut [Part],
+    aa: bool,
+    args: &Args,
+    auto: &[(usize, bool, &'static str)],
+) -> Result<(String, Option<SearchFit>), String> {
+    let partitioned = args.model == "PARTITIONED";
+    let guide = build_guide_tree(a, aa);
+    let mut report = String::from("selection_basis=guide-tree\nselection_passes=2\n");
+    let mut total_fits = 0usize;
+
+    for &(i, _, key) in auto {
+        let part_blocks = blocks(a, std::slice::from_ref(&parts[i]), 0);
+        let data = &part_blocks[0].data;
+        let part_sites = parts[i].sites.len();
+        let sample_bytes = cache_bytes(&part_blocks);
+        let taxa = a.names.len();
+
+        let stage1: Vec<String> = if aa {
+            let mut v = Vec::new();
+            for &base in &matrices::AA_ALL {
+                v.push(format!("{base}+G4"));
+                if base != "LGWAG" {
+                    v.push(format!("{base}+F+G4"));
+                }
+            }
+            v
+        } else {
+            // Stage 1: screen all 12 reversible DNA models under +G4 (and JC69/GTR baseline).
+            let mut v: Vec<String> = DNA.iter().map(|base| format!("{base}+G4")).collect();
+            v.push("JC69".into());
+            v.push("GTR+I+G4".into());
+            v
+        };
+
+        let mut evaluated = eval_guide_batch(&guide, &stage1, data, sample_bytes)?;
+
+        // Rank stage-1 models by the requested criterion to pick the top-2 base matrices.
+        let merit = |model: &str, lnl: f64| -> (Criteria, f64) {
+            let k = (2 * taxa - 3) + parameters(model);
+            let c = Criteria::from_count(k, part_sites, lnl);
+            let v = c.value(key);
+            (c, v)
+        };
+        let mut ranked_s1: Vec<(&str, f64)> = evaluated
+            .iter()
+            .map(|(m, lnl)| (m.as_str(), merit(m, *lnl).1))
+            .collect();
+        ranked_s1.sort_by(|x, y| x.1.total_cmp(&y.1));
+
+        let mut top_bases: Vec<(String, bool)> = Vec::new();
+        for (m, _) in &ranked_s1 {
+            let base = m.split('+').next().unwrap().to_string();
+            if !top_bases.iter().any(|(b, _)| b == &base) {
+                top_bases.push((base, m.contains("+F")));
+                if top_bases.len() == 2 {
+                    break;
+                }
+            }
+        }
+
+        let mut seen: HashSet<String> = evaluated.iter().map(|(m, _)| m.clone()).collect();
+        let mut stage2: Vec<String> = Vec::new();
+        let mut push_unique = |cand: String| {
+            if seen.insert(cand.clone()) {
+                stage2.push(cand);
+            }
+        };
+
+        if aa {
+            if let Some((b1, f1)) = top_bases.first() {
+                let freq = if *f1 { "+F" } else { "" };
+                for suffix in [
+                    "", "+I", "+I+G4", "+R2", "+R3", "+R4", "+I+R2", "+I+R3", "+I+R4",
+                ] {
+                    push_unique(format!("{b1}{freq}{suffix}"));
+                }
+                if *f1 {
+                    for suffix in ["+R2", "+R3", "+R4", "+I+R3", "+I+R4"] {
+                        push_unique(format!("{b1}{suffix}"));
+                    }
+                }
+                if b1 != "LGWAG" {
+                    push_unique(format!("{b1}+FO+G4"));
+                    for suffix in ["+C10", "+C10+G4", "+C20", "+C20+G4", "+C10+R3"] {
+                        push_unique(format!("{b1}{suffix}"));
+                    }
+                }
+            }
+            if let Some((b2, f2)) = top_bases.get(1) {
+                let freq = if *f2 { "+F" } else { "" };
+                for suffix in ["+I+G4", "+R2", "+R3", "+R4", "+I+R3", "+I+R4"] {
+                    push_unique(format!("{b2}{freq}{suffix}"));
+                }
+                if b2 != "LGWAG" {
+                    for suffix in ["+C10+G4", "+C20+G4"] {
+                        push_unique(format!("{b2}{suffix}"));
+                    }
+                } else if let Some(b_single) = ranked_s1
+                    .iter()
+                    .map(|(m, _)| m.split('+').next().unwrap())
+                    .find(|&b| b != "LGWAG" && !top_bases.iter().any(|(tb, _)| tb == b))
+                {
+                    for suffix in ["+C10+G4", "+C20+G4"] {
+                        push_unique(format!("{b_single}{suffix}"));
+                    }
+                }
+            }
+        } else {
+            for (base, _) in &top_bases {
+                for suffix in [
+                    "", "+I", "+I+G4", "+R2", "+R3", "+R4", "+I+R2", "+I+R3", "+I+R4",
+                ] {
+                    push_unique(format!("{base}{suffix}"));
+                }
+                if matches!(
+                    base.as_str(),
+                    "F81" | "HKY85" | "K81UF" | "TN93" | "TIM2" | "TIM3" | "TVM" | "GTR"
+                ) {
+                    push_unique(format!("{base}+FO+G4"));
+                }
+            }
+        }
+
+        let s2_res = eval_guide_batch(&guide, &stage2, data, sample_bytes)?;
+        evaluated.extend(s2_res);
+        total_fits += evaluated.len();
+
+        let mut winner = None;
+        let mut min = f64::INFINITY;
+        for (model, lnl) in &evaluated {
+            let (c, score_val) = merit(model, *lnl);
+            let label = if partitioned {
+                format!("{}:{model}", parts[i].name)
+            } else {
+                model.clone()
+            };
+            writeln!(
+                report,
+                "candidate={label}\t{lnl}\t{}\t{}\t{}\t{}",
+                c.k,
+                c.aic,
+                c.aicc.map(|x| x.to_string()).unwrap_or_default(),
+                c.bic
+            )
+            .unwrap();
+            if score_val < min {
+                min = score_val;
+                winner = Some(model.clone());
+            }
+        }
+        let chosen = winner.ok_or_else(|| format!("AICc undefined for {}", parts[i].name))?;
+        writeln!(report, "criterion.{}={key}", parts[i].name).unwrap();
+        if !partitioned {
+            writeln!(report, "criterion={key}").unwrap();
+        }
+        parts[i].model = chosen;
+    }
+    writeln!(report, "selection_fits={total_fits}").unwrap();
+    Ok((report, None))
+}
+
+fn format_site_ranges(sites: &[usize]) -> String {
+    if sites.is_empty() {
+        return String::new();
+    }
+    let mut sorted = sites.to_vec();
+    sorted.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &s in &sorted[1..] {
+        if s == prev + 1 {
+            prev = s;
+        } else {
+            if start == prev {
+                ranges.push(format!("{}", start + 1));
+            } else {
+                ranges.push(format!("{}-{}", start + 1, prev + 1));
+            }
+            start = s;
+            prev = s;
+        }
+    }
+    if start == prev {
+        ranges.push(format!("{}", start + 1));
+    } else {
+        ranges.push(format!("{}-{}", start + 1, prev + 1));
+    }
+    ranges.join(", ")
+}
+
+fn patterns_for_sites(a: &Alignment, sites: &[usize]) -> Patterns {
+    let mut counts = BTreeMap::new();
+    for &idx in sites {
+        *counts
+            .entry(a.rows.iter().map(|r| r[idx]).collect())
+            .or_insert(0) += 1;
+    }
+    Patterns {
+        columns: counts.into_iter().collect(),
+        n: a.names.len(),
+    }
+}
+
+fn eval_subset_model(
+    guide: &Tree,
+    model_name: &str,
+    data: &Patterns,
+    proportional: bool,
+) -> Result<f64, String> {
+    let mut block = Block::new(model_name, data.clone());
+    for _ in 0..2 {
+        block.update(guide);
+        if proportional {
+            let best = maximize(block.part_rate, 0.05, 20.0, |r| {
+                block.part_rate = r;
+                block.score(guide)
+            });
+            block.part_rate = best;
+        }
+    }
+    let score = block.score(guide);
+    if !score.is_finite() {
+        return Err(format!("non-finite likelihood for {model_name}"));
+    }
+    Ok(score)
+}
+
+fn best_model_for_subset(
+    guide: &Tree,
+    a: &Alignment,
+    sites: &[usize],
+    explicit_candidates: &[String],
+    aa: bool,
+    proportional: bool,
+    ln_n_total: f64,
+) -> Result<(String, f64), String> {
+    let data = patterns_for_sites(a, sites);
+    let mut models: Vec<String> = Vec::new();
+    if !explicit_candidates.is_empty() {
+        for m in explicit_candidates {
+            if !models.contains(m) {
+                models.push(m.clone());
+            }
+        }
+    } else if aa {
+        // Two-stage screening: rank all 9 AA bases with +G4, then refine top 2 with rate/freq variants.
+        let stage1: Vec<String> = matrices::AA_ALL.iter().map(|b| format!("{b}+G4")).collect();
+        let mut s1_scores: Vec<(String, f64)> = Vec::with_capacity(stage1.len());
+        for m in &stage1 {
+            let ll = eval_subset_model(guide, m, &data, proportional)?;
+            let bic = -2.0 * ll + (parameters(m) as f64) * ln_n_total;
+            s1_scores.push((m.clone(), bic));
+        }
+        s1_scores.sort_by(|x, y| x.1.total_cmp(&y.1));
+        for (m, _) in s1_scores.iter().take(2) {
+            let base = m.split('+').next().unwrap();
+            for suffix in ["", "+F", "+G4", "+F+G4", "+I", "+I+G4", "+F+I+G4", "+R3"] {
+                let cand = format!("{base}{suffix}");
+                if !models.contains(&cand) {
+                    models.push(cand);
+                }
+            }
+        }
+    } else {
+        // Two-stage DNA screening: rank all 6 bases with +G4, then refine top 2 with rate variants.
+        let stage1: Vec<String> = DNA.iter().map(|b| format!("{b}+G4")).collect();
+        let mut s1_scores: Vec<(String, f64)> = Vec::with_capacity(stage1.len());
+        for m in &stage1 {
+            let ll = eval_subset_model(guide, m, &data, proportional)?;
+            let bic = -2.0 * ll + (parameters(m) as f64) * ln_n_total;
+            s1_scores.push((m.clone(), bic));
+        }
+        s1_scores.sort_by(|x, y| x.1.total_cmp(&y.1));
+        for (m, _) in s1_scores.iter().take(2) {
+            let base = m.split('+').next().unwrap();
+            for suffix in ["", "+I", "+G4", "+I+G4", "+R2", "+R3"] {
+                let cand = format!("{base}{suffix}");
+                if !models.contains(&cand) {
+                    models.push(cand);
+                }
+            }
+        }
+    }
+
+    let mut best_model = String::new();
+    let mut best_ll = f64::NEG_INFINITY;
+    let mut best_bic = f64::INFINITY;
+    for m in &models {
+        let ll = eval_subset_model(guide, m, &data, proportional)?;
+        let bic = -2.0 * ll + (parameters(m) as f64) * ln_n_total;
+        if bic < best_bic {
+            best_bic = bic;
+            best_ll = ll;
+            best_model = m.clone();
+        }
+    }
+    Ok((best_model, best_ll))
+}
+
+/// PartitionFinder / MFP+MERGE greedy BIC partition merging on a shared guide tree.
+fn merge_partitions(
+    a: &Alignment,
+    parts: &mut Vec<Part>,
+    aa: bool,
+    args: &Args,
+    scheme_path: Option<&str>,
+) -> Result<String, String> {
+    let initial_count = parts.len();
+    let total_sites = a.rows[0].len();
+    let ln_n = (total_sites.max(1) as f64).ln();
+    let guide = build_guide_tree(a, aa);
+    let prop = args.proportional;
+
+    struct Cluster {
+        id: usize,
+        name: String,
+        sites: Vec<usize>,
+        is_auto: bool,
+        model: String,
+        ll: f64,
+    }
+
+    struct InitSpec {
+        id: usize,
+        name: String,
+        sites: Vec<usize>,
+        is_auto: bool,
+        fixed: Vec<String>,
+    }
+    struct PairJob {
+        k0: usize,
+        k1: usize,
+        sites: Vec<usize>,
+        fixed: Vec<String>,
+    }
+
+    let mut next_id = 0usize;
+    let init_specs: Vec<InitSpec> = parts
+        .iter()
+        .map(|p| {
+            let id = next_id;
+            next_id += 1;
+            let is_auto = auto_criterion(&p.model).is_some();
+            let fixed = if is_auto {
+                vec![]
+            } else {
+                vec![p.model.clone()]
+            };
+            InitSpec {
+                id,
+                name: p.name.clone(),
+                sites: p.sites.clone(),
+                is_auto,
+                fixed,
+            }
+        })
+        .collect();
+
+    let eval_cluster = |spec: InitSpec| -> Result<Cluster, String> {
+        let (model, ll) =
+            best_model_for_subset(&guide, a, &spec.sites, &spec.fixed, aa, prop, ln_n)?;
+        Ok(Cluster {
+            id: spec.id,
+            name: spec.name,
+            sites: spec.sites,
+            is_auto: spec.is_auto,
+            model,
+            ll,
+        })
+    };
+
+    let mut clusters: Vec<Cluster> = if init_specs.len() > 1 && rayon::current_num_threads() > 1 {
+        init_specs
+            .into_par_iter()
+            .map(eval_cluster)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        init_specs
+            .into_iter()
+            .map(eval_cluster)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let scheme_bic = |cs: &[Cluster]| -> f64 {
+        let ll_sum: f64 = cs.iter().map(|c| c.ll).sum();
+        let k = (2 * a.names.len() - 3)
+            + cs.iter().map(|c| parameters(&c.model)).sum::<usize>()
+            + if prop && cs.len() > 1 {
+                cs.len() - 1
+            } else {
+                0
+            };
+        -2.0 * ll_sum + (k as f64) * ln_n
+    };
+
+    let initial_bic = scheme_bic(&clusters);
+    let mut current_bic = initial_bic;
+    let mut pair_cache: BTreeMap<(usize, usize), (String, f64)> = BTreeMap::new();
+    let mut report = format!(
+        "partition_merge=greedy-bic\ninitial_partitions={initial_count}\nmerge_bic_before={initial_bic:.6}\n"
+    );
+
+    let prop_penalty = if prop { 1.0 } else { 0.0 };
+    while clusters.len() > 1 {
+        let mut to_eval: Vec<PairJob> = Vec::new();
+        for i in 0..clusters.len() {
+            for j in (i + 1)..clusters.len() {
+                let key = (
+                    clusters[i].id.min(clusters[j].id),
+                    clusters[i].id.max(clusters[j].id),
+                );
+                if !pair_cache.contains_key(&key) {
+                    let mut merged_sites = clusters[i].sites.clone();
+                    merged_sites.extend_from_slice(&clusters[j].sites);
+                    merged_sites.sort_unstable();
+                    let fixed = if clusters[i].is_auto || clusters[j].is_auto {
+                        vec![]
+                    } else if clusters[i].model == clusters[j].model {
+                        vec![clusters[i].model.clone()]
+                    } else {
+                        vec![clusters[i].model.clone(), clusters[j].model.clone()]
+                    };
+                    to_eval.push(PairJob {
+                        k0: key.0,
+                        k1: key.1,
+                        sites: merged_sites,
+                        fixed,
+                    });
+                }
+            }
+        }
+        type PairResult = ((usize, usize), (String, f64));
+        let eval_job = |job: PairJob| -> Result<PairResult, String> {
+            let res = best_model_for_subset(&guide, a, &job.sites, &job.fixed, aa, prop, ln_n)?;
+            Ok(((job.k0, job.k1), res))
+        };
+        let computed = if to_eval.len() > 1 && rayon::current_num_threads() > 1 {
+            to_eval
+                .into_par_iter()
+                .map(eval_job)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            to_eval
+                .into_iter()
+                .map(eval_job)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (key, val) in computed {
+            pair_cache.insert(key, val);
+        }
+
+        let mut best_pair: Option<(usize, usize, f64, String, f64)> = None;
+        for i in 0..clusters.len() {
+            for j in (i + 1)..clusters.len() {
+                let key = (
+                    clusters[i].id.min(clusters[j].id),
+                    clusters[i].id.max(clusters[j].id),
+                );
+                let (m_ij, ll_ij) = &pair_cache[&key];
+                let dp = (parameters(m_ij) as f64)
+                    - (parameters(&clusters[i].model) as f64)
+                    - (parameters(&clusters[j].model) as f64)
+                    - prop_penalty;
+                let delta_bic = -2.0 * (*ll_ij - clusters[i].ll - clusters[j].ll) + dp * ln_n;
+                if delta_bic < -1e-6 && best_pair.as_ref().is_none_or(|b| delta_bic < b.2) {
+                    best_pair = Some((i, j, delta_bic, m_ij.clone(), *ll_ij));
+                }
+            }
+        }
+        let Some((i, j, delta_bic, m_ij, ll_ij)) = best_pair else {
+            break;
+        };
+        let right = clusters.remove(j);
+        let left = clusters.remove(i);
+        let mut sites = left.sites;
+        sites.extend(right.sites);
+        sites.sort_unstable();
+        let name = format!("{}+{}", left.name, right.name);
+        writeln!(
+            report,
+            "merge_step={}+{}->{name}\t{m_ij}\tdeltaBIC={delta_bic:.4}",
+            left.name, right.name
+        )
+        .unwrap();
+        let id = next_id;
+        next_id += 1;
+        clusters.push(Cluster {
+            id,
+            name,
+            sites,
+            is_auto: left.is_auto || right.is_auto,
+            model: m_ij,
+            ll: ll_ij,
+        });
+        current_bic = scheme_bic(&clusters);
+    }
+
+    writeln!(
+        report,
+        "merged_partitions={}\nmerge_bic_after={current_bic:.6}",
+        clusters.len()
+    )
+    .unwrap();
+
+    *parts = clusters
+        .into_iter()
+        .map(|c| Part {
+            name: c.name,
+            sites: c.sites,
+            model: c.model,
+        })
+        .collect();
+
+    if let Some(path) = scheme_path {
+        let mut txt = String::new();
+        for p in parts.iter() {
+            writeln!(
+                txt,
+                "{}, {} = {}",
+                p.model,
+                p.name,
+                format_site_ranges(&p.sites)
+            )
+            .unwrap();
+        }
+        fs::write(path, txt).map_err(|e| format!("failed to write {path}: {e}"))?;
+        writeln!(report, "best_scheme={path}").unwrap();
+    }
+    Ok(report)
+}
+
 // Refit the entire linked tree for each distinct model vector. Retain only
 // scores across sweeps plus the single current winning fit, so memory does
 // not grow by a tree per candidate while avoiding a redundant final search.
@@ -2641,13 +3919,16 @@ fn select(
     let partitioned = args.model == "PARTITIONED";
     let mut auto = Vec::new();
     for (i, p) in parts.iter_mut().enumerate() {
-        if let Some(key) = p.model.strip_prefix("AUTO-") {
-            auto.push((i, key.to_string()));
+        if let Some((is_full, key)) = auto_criterion(&p.model) {
+            auto.push((i, is_full, key));
             p.model = if aa { "LG" } else { "JC69" }.into();
         }
     }
     if auto.is_empty() {
         return Ok((String::new(), None));
+    }
+    if auto.iter().any(|&(_, is_full, _)| is_full) {
+        return select_full(a, parts, aa, args, &auto);
     }
     let sample_bytes = cache_bytes(&blocks(a, parts, 0));
     let mut cache = BTreeMap::new();
@@ -2656,7 +3937,7 @@ fn select(
     for pass in 1..=8 {
         let mut report = format!("selection_basis=full-search\nselection_passes={pass}\n");
         let mut changed = false;
-        for &(i, ref key) in &auto {
+        for &(i, _, key) in &auto {
             let mut pending = Vec::new();
             for (idx, model) in models.iter().enumerate() {
                 let mut trial = parts.to_vec();
@@ -2801,16 +4082,85 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         return Ok(());
     }
     let partitioned = args.model == "PARTITIONED";
-    let (report, reused) = select(&a, &mut parts, aa, args)?;
+    let initial_parts = parts.clone();
+    if args.gcf && initial_parts.len() < 2 {
+        return Err("--gcf requires at least 2 partitions".into());
+    }
+    let (report, reused) = if partitioned && args.merge_partitions {
+        let scheme_path = format!("{}.phyrust.best_scheme.txt", args.input);
+        (
+            merge_partitions(&a, &mut parts, aa, args, Some(&scheme_path))?,
+            None,
+        )
+    } else {
+        select(&a, &mut parts, aa, args)?
+    };
     let mut ensemble = guided::Ensemble::default();
     let mut finalists = Vec::new();
-    let (tree, b, scores) = match reused {
-        Some(fit) if !args.guided && args.starts == 1 => fit,
-        _ => search_record(&a, &parts, args, 0, &mut ensemble, &mut finalists)?,
+    let fast_single_dna = !aa
+        && !partitioned
+        && !parts[0].model.contains("+R")
+        && args.starts == 1
+        && args.tree.is_none()
+        && !args.evaluate
+        && reused.is_none();
+    let (mut tree, b, scores) = if args.evaluate {
+        let tree_path = args.tree.as_deref().ok_or("--evaluate requires --tree")?;
+        let text = fs::read_to_string(tree_path)
+            .map_err(|e| format!("failed to read --tree '{tree_path}': {e}"))?;
+        let mut t = Tree::from_newick(&text, &a.names)?;
+        let mut blk = blocks(&a, &parts, 0);
+        let mut prev = f64::NEG_INFINITY;
+        for _ in 0..8 {
+            sweep(&mut t, &blk);
+            for x in blk.iter_mut() {
+                x.update(&t);
+            }
+            if args.proportional && blk.len() > 1 {
+                optimize_part_rates(&mut t, &mut blk);
+            }
+            let cur: f64 = blk.iter().map(|x| x.score(&t)).sum();
+            if cur.is_finite() && (cur - prev).abs() < 1e-6 {
+                break;
+            }
+            prev = cur;
+        }
+        sweep(&mut t, &blk);
+        refine_rates(&mut t, &mut blk);
+        let final_s: f64 = blk.iter().map(|x| x.score(&t)).sum();
+        if !final_s.is_finite() {
+            return Err("non-finite likelihood on fixed --tree".into());
+        }
+        (t, blk, vec![final_s])
+    } else if let Some(fit) =
+        reused.filter(|_| !args.guided && args.starts == 1 && args.tree.is_none())
+    {
+        fit
+    } else if fast_single_dna {
+        let (t, m, score, sc) = if let Some(seed) = args.seed {
+            crate::ml::search_seeded(
+                &data,
+                &parts[0].model,
+                args.starts,
+                args.search == "SPR",
+                seed,
+            )
+        } else {
+            crate::ml::search(&data, &parts[0].model, args.starts, args.search == "SPR")
+        };
+        if !score.is_finite() {
+            return Err("non-finite likelihood".into());
+        }
+        let blk = Block::from_dna_model(&parts[0].model, data.clone(), &m);
+        (t, vec![blk], sc)
+    } else {
+        search_record(&a, &parts, args, 0, &mut ensemble, &mut finalists)?
     };
     let mut support_counts = Supports::new();
     let mut boot_trees = Vec::new();
     let mut trees = String::new();
+    let mut ufb_meta: Option<(usize, usize, f64)> = None;
+    let mut effective_bootstrap = args.bootstrap;
     let need_boot = args.bootstrap > 0 && matches!(args.support.as_str(), "bootstrap" | "tbe");
     if need_boot {
         let boot_width = outer_width(args.bootstrap, cache_bytes(&b));
@@ -2848,6 +4198,42 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     let tree_newick = match args.support.as_str() {
+        "ufb" | "sh-alrt+ufb" => {
+            let ufb_reps = if args.bootstrap > 0 {
+                args.bootstrap
+            } else {
+                1000
+            };
+            effective_bootstrap = ufb_reps;
+            let ufb = support::ufboot(&tree, &b, &finalists, ufb_reps, args.seed);
+            if !args.evaluate {
+                tree = ufb.tree;
+            }
+            for bt in &ufb.boot_trees {
+                writeln!(trees, "{}", bt.newick(&a.names, &Supports::new(), 0))?;
+            }
+            ufb_meta = Some((ufb.pool_size, ufb.rounds, ufb.corr));
+            if args.support == "sh-alrt+ufb" {
+                let sh = support::sh_alrt(&tree, &b, 1000);
+                let labels: BTreeMap<_, _> = tree
+                    .splits()
+                    .into_iter()
+                    .map(|s| {
+                        let sh_v = sh.get(&s).copied().unwrap_or(0.0);
+                        let u_v = ufb.support.get(&s).copied().unwrap_or(0.0);
+                        (s, format!("{sh_v:.1}/{u_v:.1}"))
+                    })
+                    .collect();
+                tree.newick_labeled(&a.names, &labels)
+            } else {
+                let labels: BTreeMap<_, _> = ufb
+                    .support
+                    .into_iter()
+                    .map(|(s, v)| (s, format!("{v:.1}")))
+                    .collect();
+                tree.newick_labeled(&a.names, &labels)
+            }
+        }
         "tbe" => {
             let labels: BTreeMap<_, _> = support::tbe(&tree, &boot_trees)
                 .into_iter()
@@ -2882,12 +4268,24 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         "model={}\ndatatype={alphabet}\ntaxa={}\nlnL={total:.10}\nbootstrap={}\nsupport_method={}\nsearch={}\nstarts={}\nstart_lnL={scores:?}\ntime={:.3} seconds\n",
         chosen,
         tree.n,
-        args.bootstrap,
+        effective_bootstrap,
         args.support,
         args.search,
         scores.len(),
         now.elapsed().as_secs_f64()
     );
+    if let Some((pool_size, rounds, corr)) = ufb_meta {
+        writeln!(
+            stats,
+            "ufboot_trees={pool_size}\nufboot_rounds={rounds}\nufboot_corr={corr:.4}"
+        )?;
+    }
+    if let Some(seed) = args.seed {
+        writeln!(stats, "seed={seed}")?;
+    }
+    if args.evaluate {
+        writeln!(stats, "evaluated_tree=true")?;
+    }
     stats.push_str(&report);
     let k = parameter_count(tree.n, &parts, args.proportional);
     let criteria = Criteria::from_count(k, len, total);
@@ -2915,9 +4313,15 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
             writeln!(stats, "partition_rate.{}={:.6}", p.name, x.part_rate)?;
         }
         if let Some(mix) = x.mixture {
-            writeln!(stats, "mixture{suffix}={mix}")?;
+            if x.opt_weights {
+                writeln!(stats, "mixture{suffix}={mix}+W")?;
+                let ws: Vec<String> = x.kernels.iter().map(|&(_, w)| format!("{w:.5}")).collect();
+                writeln!(stats, "mixture_weights{suffix}=[{}]", ws.join(","))?;
+            } else {
+                writeln!(stats, "mixture{suffix}={mix}")?;
+            }
         }
-        if aa {
+        if aa || x.opt_freqs {
             writeln!(stats, "frequencies{suffix}={:?}", x.pi)?;
         }
 
@@ -2937,11 +4341,37 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
     if args.guided {
         ensemble.write(&prefix, &a.names, &mut stats, args.starts)?;
     }
-    if finalists.len() >= 2 {
+    if let Some(ref test_path) = args.test_trees {
+        let text = fs::read_to_string(test_path)
+            .map_err(|e| format!("failed to read --test-trees '{test_path}': {e}"))?;
+        let user_trees = Tree::parse_newick_set(&text, &a.names)?;
+        if user_trees.len() < 2 {
+            return Err("--test-trees requires at least 2 Newick trees".into());
+        }
+        let fit_one = |mut t: Tree| -> (Tree, Vec<Block>, f64) {
+            sweep(&mut t, &b);
+            let s: f64 = b.iter().map(|x| x.score(&t)).sum();
+            (t, b.clone(), s)
+        };
+        let evaluated: Vec<(Tree, Vec<Block>, f64)> = if rayon::current_num_threads() > 1 {
+            user_trees.into_par_iter().map(fit_one).collect()
+        } else {
+            user_trees.into_iter().map(fit_one).collect()
+        };
+        writeln!(stats, "tested_trees={}", evaluated.len())?;
+        diagnostics::write_topology_tests(&format!("{prefix}.tests.tsv"), &evaluated, 10_000)?;
+    } else if finalists.len() >= 2 {
         diagnostics::write_topology_tests(&format!("{prefix}.tests.tsv"), &finalists, 10_000)?;
     }
-    if need_boot {
+    if !trees.is_empty() {
         fs::write(format!("{prefix}.boot"), trees)?;
+    }
+    if args.asr {
+        let n_nodes = diagnostics::write_asr(&prefix, &a, &parts, &b, &tree, aa)?;
+        writeln!(
+            stats,
+            "asr_nodes={n_nodes}\nasr_state={prefix}.state\nasr_fasta={prefix}.asr.fa\nasr_tree={prefix}.asr.treefile"
+        )?;
     }
     if !args.no_signals {
         let scfl_map = if args.scfl && b.len() == 1 {
@@ -2949,12 +4379,22 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
         } else {
             None
         };
-        crate::signal::write_with_scfl(
+        let gcf_map = if args.gcf && partitioned {
+            let loci_path = format!("{prefix}.loci.treefile");
+            let (map, n_loci) =
+                diagnostics::fit_locus_trees_and_gcf(&a, &initial_parts, &tree, aa, &loci_path)?;
+            writeln!(stats, "gcf_loci={n_loci}\nloci_trees={loci_path}")?;
+            Some(map)
+        } else {
+            None
+        };
+        crate::signal::write_with_factors(
             &format!("{prefix}.signals.tsv"),
             &tree,
             &data,
             &a.names,
             scfl_map.as_ref(),
+            gcf_map.as_ref(),
         )?;
         let failed = diagnostics::write_composition(
             &format!("{prefix}.composition.tsv"),
@@ -3673,10 +5113,11 @@ fn protein_start_streams_preserve_nj_and_prefix() {
 #[test]
 fn start_batches_respect_thread_and_profile_limits() {
     let mib = 1024 * 1024;
-    assert_eq!(start_width(16, 16, mib), 4);
+    assert_eq!(start_width(16, 16, mib), 16);
+    assert_eq!(start_width(8, 8, mib), 8);
     assert_eq!(start_width(3, 2, mib), 2);
-    assert_eq!(start_width(16, 4, 32 * mib), 2);
-    assert_eq!(start_width(16, 4, 65 * mib), 1);
+    assert_eq!(start_width(16, 8, 32 * mib), 4);
+    assert_eq!(start_width(16, 8, 129 * mib), 1);
     assert_eq!(start_width(1, 16, 1), 1);
 }
 
@@ -3713,24 +5154,27 @@ fn parallel_protein_starts_preserve_order_and_winner() {
 
 #[test]
 fn ranking_slots_are_shared_by_the_batch() {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap()
-        .install(|| {
-            let mut b = [Block::new(
-                "LG+G4",
-                Patterns {
-                    n: 6,
-                    columns: vec![(vec![1, 2, 4, 8, 16, 32], 1)],
-                },
-            )];
-            for (active, expected) in [(1, 4), (2, 2), (3, 1), (4, 1), (1, 4)] {
-                b[0].concurrent_starts = active;
-                assert_eq!(ranking_workers(&b, usize::MAX), expected);
-                assert_eq!(SprWorkspace::new(&b).slots.len(), expected);
-            }
-        });
+    for threads in [4, 8] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                let mut b = [Block::new(
+                    "LG+G4",
+                    Patterns {
+                        n: 6,
+                        columns: vec![(vec![1, 2, 4, 8, 16, 32], 1)],
+                    },
+                )];
+                for active in [1, 2, 4, threads] {
+                    let expected = (threads / active).max(1);
+                    b[0].concurrent_starts = active;
+                    assert_eq!(ranking_workers(&b, usize::MAX), expected);
+                    assert_eq!(SprWorkspace::new(&b).slots.len(), expected);
+                }
+            });
+    }
 }
 
 #[test]
@@ -4070,4 +5514,254 @@ fn profile_mixtures_c10_c20_match_iqtree_and_derivatives() {
     // Sweep optimization must improve likelihood cleanly with 80 classes.
     let after = sweep(&mut t, std::slice::from_ref(&c20g4));
     assert!(after >= ll_c20g4 - 1e-8);
+}
+
+#[test]
+fn auto_full_selects_extended_models_on_guide_tree() {
+    let a = Alignment::read(
+        ">a\nARNDCQEGHILKMFPSTWYVARNDCQEGHILKMFPSTWYV\n\
+         >b\nVRNDCQEGHILKMFPSTWYVARNDCQEGHILKMFPSTWYV\n\
+         >c\nGYNDCQEGHILKMFPSTWYVLKMFPSTWYVARNDCQEGHI\n\
+         >d\nYYNDCQEGHILKMFPSTWYVLKMFPSTWYVARNDCQEGHL\n",
+        true,
+    )
+    .unwrap();
+    let args = Args {
+        input: String::new(),
+        model: "AUTO-FULL".into(),
+        partitions: None,
+        datatype: Some("aa".into()),
+        starts: 1,
+        search: "NNI".into(),
+        threads: 1,
+        bootstrap: 0,
+        support: "bootstrap".into(),
+        seed: None,
+        tree: None,
+        evaluate: false,
+        test_trees: None,
+        proportional: false,
+        merge_partitions: false,
+        scfl: false,
+        gcf: false,
+        asr: false,
+        nj_only: false,
+        guided: false,
+        sitefreq: None,
+        matrix: None,
+        no_signals: true,
+    };
+    let mut parts = vec![Part {
+        name: "all".into(),
+        model: "AUTO-FULL".into(),
+        sites: (0..a.rows[0].len()).collect(),
+    }];
+    let (report, reused) = select(&a, &mut parts, true, &args).unwrap();
+    assert!(reused.is_none());
+    assert!(report.contains("selection_basis=guide-tree"));
+    assert!(report.contains("criterion=BIC"));
+    assert!(report.contains("Q.PFAM+G4"));
+    assert!(report.contains("MTREV+G4"));
+    assert!(report.contains("CPREV+G4"));
+    assert!(report.contains("+C10") && report.contains("+C20") && report.contains("+R3"));
+    assert!(report.matches("candidate=").count() >= 25);
+    assert!(!parts[0].model.starts_with("AUTO-"));
+
+    // DNA AUTO-FULL evaluates 24 classic models + 6 FreeRate models = 30 candidates.
+    let dna = Alignment::parse(
+        ">a\nACGTACGTACGTAAAACCCCGGGGTTTTACGTACGT\n\
+         >b\nACGTACGTACGTAAAACCCCGGGGTTTCACGTACGT\n\
+         >c\nTGCAACGTACGTGGGGCCCCAAAATTTTACGTACGA\n\
+         >d\nTGCAACGTACGTGGGGCCCCAAAATTTCACGTACGA\n",
+    )
+    .unwrap();
+    let mut dna_parts = vec![Part {
+        name: "all".into(),
+        model: "AUTO-FULL-AIC".into(),
+        sites: (0..dna.rows[0].len()).collect(),
+    }];
+    let (dna_report, _) = select(&dna, &mut dna_parts, false, &args).unwrap();
+    assert!(dna_report.contains("selection_basis=guide-tree"));
+    assert!(dna_report.contains("criterion=AIC"));
+    assert!(dna_report.matches("candidate=").count() >= 28);
+    assert!(
+        dna_report.contains("TIM2+G4")
+            && dna_report.contains("TVM+G4")
+            && dna_report.contains("SYM+G4")
+    );
+    assert!(
+        dna_report.contains("+R2") && dna_report.contains("+R3") && dna_report.contains("+I+R3")
+    );
+}
+
+#[test]
+fn c60_and_em_mixture_weights_improve_likelihood_monotonically() {
+    assert_eq!(canonical("LG+G4+W+C60").unwrap(), "LG+C60+W+G4");
+    assert_eq!(canonical("LGWAG+G4+W").unwrap(), "LGWAG+W+G4");
+    assert!(canonical("LG+W").is_err());
+    assert!(canonical("LG+C60+F").is_err());
+    assert_eq!(parameters("LG+C60"), 0);
+    assert_eq!(parameters("LG+C60+W+G4"), 60);
+    assert_eq!(parameters("LG+C20+W"), 19);
+    assert_eq!(parameters("LG+C10+W"), 9);
+    assert_eq!(parameters("LGWAG+W"), 1);
+
+    // Hydrophobic-dominated alignment where EM should heavily upweight hydrophobic profiles.
+    let a = Alignment::read(
+        ">a\nIIILVVVVLLLIIMMMVVLLIIIVVVLLLM\n\
+         >b\nIIILVVVVLLLIIMMMVVLLIIIVVVLLLI\n\
+         >c\nVVVLLLLLIIIVVMMMLLVVVVVLLLIIMV\n\
+         >d\nVVVLLLLLIIIVVMMMLLVVVVVLLLIIMI\n",
+        true,
+    )
+    .unwrap();
+    let data = a.patterns(0);
+    let mut t = data.start_states(20);
+    let c60 = Block::new("LG+C60+G4", data.clone());
+    assert_eq!(c60.categories(), 240);
+    assert!(c60.score(&t).is_finite());
+
+    let fixed = Block::new("LG+C10", data.clone());
+    sweep(&mut t, std::slice::from_ref(&fixed));
+    let ll_fixed = fixed.score(&t);
+
+    let mut opt = Block::new("LG+C10+W", data);
+    opt.optimize_mixture_weights(&t);
+    let ll_opt = opt.score(&t);
+    let w_sum: f64 = opt.kernels.iter().map(|&(_, w)| w).sum();
+    assert!((w_sum - 1.0).abs() < 1e-12);
+    assert!(
+        ll_opt > ll_fixed + 10.0,
+        "expected EM +W to substantially beat fixed C10 on hydrophobic alignment: fixed={ll_fixed} opt={ll_opt}"
+    );
+}
+
+#[test]
+fn greedy_partition_merge_combines_identical_and_separates_divergent() {
+    assert_eq!(format_site_ranges(&[0, 1, 2, 5, 6, 9]), "1-3, 6-7, 10");
+    // g1 (1-40) and g2 (41-80): identical AT-rich slow process;
+    // g3 (81-120): strongly divergent GC-rich process.
+    let at_a = "AAATTTAAATAAATTTTAAA".repeat(2);
+    let at_b = "AAATTTAAATAAATTTTAAA".repeat(2);
+    let at_c = "AAATTTAAATAAATTTTATT".repeat(2);
+    let at_d = "AAATTTAAATAAATTTTATT".repeat(2);
+    let gc_a = "CCCGGGCCCGCCCGGGGCCC".repeat(2);
+    let gc_b = "CCCGGGCCCGCCCGGGGCCG".repeat(2);
+    let gc_c = "GGGCCCGGGCGGGCCCCGGG".repeat(2);
+    let gc_d = "GGGCCCGGGCGGGCCCCGGC".repeat(2);
+    let fasta = format!(
+        ">a\n{at_a}{at_a}{gc_a}\n>b\n{at_b}{at_b}{gc_b}\n>c\n{at_c}{at_c}{gc_c}\n>d\n{at_d}{at_d}{gc_d}\n"
+    );
+    let a = Alignment::parse(&fasta).unwrap();
+    let mut parts = vec![
+        Part {
+            name: "g1".into(),
+            model: "AUTO-FULL".into(),
+            sites: (0..40).collect(),
+        },
+        Part {
+            name: "g2".into(),
+            model: "AUTO-FULL".into(),
+            sites: (40..80).collect(),
+        },
+        Part {
+            name: "g3".into(),
+            model: "AUTO-FULL".into(),
+            sites: (80..120).collect(),
+        },
+    ];
+    let args = Args {
+        input: String::new(),
+        model: "PARTITIONED".into(),
+        partitions: None,
+        datatype: Some("nt".into()),
+        starts: 1,
+        search: "NNI".into(),
+        threads: 1,
+        bootstrap: 0,
+        support: "bootstrap".into(),
+        seed: None,
+        tree: None,
+        evaluate: false,
+        test_trees: None,
+        proportional: true,
+        merge_partitions: true,
+        scfl: false,
+        gcf: false,
+        asr: false,
+        nj_only: false,
+        guided: false,
+        sitefreq: None,
+        matrix: None,
+        no_signals: true,
+    };
+    let report = merge_partitions(&a, &mut parts, false, &args, None).unwrap();
+    assert!(report.contains("partition_merge=greedy-bic"));
+    assert!(report.contains("initial_partitions=3"));
+    // g1 and g2 must merge into a single partition while g3 stays separate.
+    assert_eq!(
+        parts.len(),
+        2,
+        "expected 2 merged partitions, got report:\n{report}"
+    );
+    assert!(parts
+        .iter()
+        .any(|p| p.sites.len() == 80 && p.name.contains("g1") && p.name.contains("g2")));
+    assert!(parts.iter().any(|p| p.sites.len() == 40 && p.name == "g3"));
+}
+
+#[test]
+fn protein_fo_frequencies_improve_likelihood() {
+    let fasta = "\
+>a\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ\n\
+>b\nMKTAYIAKQRQISFVKSQFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ\n\
+>c\nMKTAYVAKQRQISFVKSQFSRQLEERLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRK\n\
+>d\nMRTAYVAKQRQISFVKSQFSRQLEERLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFDVVHSLAKWKRK\n\
+>e\nMRTAYVAKQRQITFVKSHFSRQLEDRLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFDVVHSLAQWKRK\n";
+    let a = Alignment::read(fasta, true).unwrap();
+    let d = a.patterns(0);
+    let mut t_f = d.start_states(20);
+    let mut b_f = [Block::new("LG+F+G4", d.clone())];
+    for _ in 0..3 {
+        sweep(&mut t_f, &b_f);
+        b_f[0].update(&t_f);
+    }
+    let ll_f = b_f[0].score(&t_f);
+
+    let mut t_fo = d.start_states(20);
+    let mut b_fo = [Block::new("LG+FO+G4", d)];
+    for _ in 0..3 {
+        sweep(&mut t_fo, &b_fo);
+        b_fo[0].update(&t_fo);
+    }
+    let ll_fo = b_fo[0].score(&t_fo);
+    assert!(
+        ll_fo >= ll_f - 1e-4,
+        "expected LG+FO+G4 ({ll_fo}) >= LG+F+G4 ({ll_f})"
+    );
+    let sum_pi: f64 = b_fo[0].pi.iter().sum();
+    assert!((sum_pi - 1.0).abs() < 1e-9);
+    assert!(canonical("LGWAG+FO").is_err());
+    assert!(canonical("LG+F+FO").is_err());
+    assert_eq!(canonical("JC69+FO").unwrap(), "F81+FO");
+    assert_eq!(canonical("K80+FO").unwrap(), "HKY85+FO");
+}
+
+#[test]
+fn dna_block_from_ml_model_matches_exact_likelihood() {
+    let fasta = "\
+>a\nACGTTTGCAACCGGTTACGTTTGCAACCGGTTACGTTTGCAACCGGTT\n\
+>b\nACGTTTGCATCCGGTTACGTTTGCATCCGGTTACGTTTGCATCCGGTT\n\
+>c\nACATTTGCAACCGGTCACATTTGCAACCGGTCACATTTGCAACCGGTC\n\
+>d\nACATTCGCAACCGGTCACATTCGCAACCGGTCACATTCGCAACCGGTC\n\
+>e\nGCATTCGCAACCGGTCGCATTCGCAACCGGTCGCATTCGCAACCGGTC\n";
+    let d = Alignment::parse(fasta).unwrap().patterns(0);
+    let (t, m, score, _) = crate::ml::search(&d, "GTR+FO+G4", 1, false);
+    let blk = Block::from_dna_model("GTR+FO+G4", d, &m);
+    assert!(
+        (blk.score(&t) - score).abs() < 1e-8,
+        "linked {} vs ml {}",
+        blk.score(&t),
+        score
+    );
 }

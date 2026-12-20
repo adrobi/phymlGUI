@@ -487,3 +487,550 @@ def test_phase3_unrest_ml_rooting_verified_by_scipy(tmp_path):
         assert float(stats['lnL']) == pytest.approx(scipy_lnl, abs=1e-5), (
             f'{model}: PhyRust={stats["lnL"]} vs SciPy={scipy_lnl}'
         )
+
+
+def test_auto_full_model_selection_aa_and_nt(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    aa_src = tmp_path / 'aa_auto_full.fa'
+    aa_src.write_text(
+        '>a\nARNDCQEGHILKMFPSTWYVARNDCQEGHILKMFPSTWYV\n'
+        '>b\nVRNDCQEGHILKMFPSTWYVARNDCQEGHILKMFPSTWYV\n'
+        '>c\nGYNDCQEGHILKMFPSTWYVLKMFPSTWYVARNDCQEGHI\n'
+        '>d\nYYNDCQEGHILKMFPSTWYVLKMFPSTWYVARNDCQEGHL\n'
+    )
+    params = dict(datatype='aa', model='AUTO-FULL', support_method='abayes', mpi_np='2')
+    assert not engine.validate(params, paths)
+    subprocess.run(engine.command(exe, str(aa_src), params), check=True)
+    stats = engine.parse_stats(engine.outputs(str(aa_src)))
+    assert stats['selection_basis'] == 'guide-tree'
+    assert stats['criterion'] == 'BIC'
+    assert not stats['model'].startswith('AUTO-')
+    models = {r['model'] for r in stats['models']}
+    assert len(models) >= 25
+    assert {'Q.PFAM+G4', 'MTREV+G4', 'CPREV+G4'} <= models
+    assert any('+C10' in m for m in models) and any('+C20' in m for m in models)
+    assert any('+R3' in m for m in models)
+
+    dna_src = tmp_path / 'dna_auto_full.fa'
+    dna_src.write_text(
+        '>a\nACGTACGTACGTAAAACCCCGGGGTTTTACGTACGT\n'
+        '>b\nACGTACGTACGTAAAACCCCGGGGTTTCACGTACGT\n'
+        '>c\nTGCAACGTACGTGGGGCCCCAAAATTTTACGTACGA\n'
+        '>d\nTGCAACGTACGTGGGGCCCCAAAATTTCACGTACGA\n'
+    )
+    dna_params = dict(datatype='nt', model='AUTO-FULL-AIC', support_method='0', mpi_np='2')
+    assert not engine.validate(dna_params, paths)
+    subprocess.run(engine.command(exe, str(dna_src), dna_params), check=True)
+    dna_stats = engine.parse_stats(engine.outputs(str(dna_src)))
+    assert dna_stats['selection_basis'] == 'guide-tree'
+    assert dna_stats['criterion'] == 'AIC'
+    assert len(dna_stats['models']) >= 28
+    dna_models = {r['model'] for r in dna_stats['models']}
+    assert {'TIM2+G4', 'TVM+G4', 'SYM+G4'} <= dna_models
+    assert any('+I+R3' in m for m in dna_models)
+    assert any('+R2' in r['model'] for r in dna_stats['models'])
+
+
+def test_c60_and_em_weights_verified_against_iqtree(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    aa_src = tmp_path / 'c60_test.fa'
+    aa_src.write_text(
+        '>a\nARNDCQEGHILKMFPSTWYVLLLLVVVVIIII\n'
+        '>b\nVRNDCQEGHILKMFPSTWYVLLLLVVVVIIIL\n'
+        '>c\nGYNDCQEGHILKMFPSTWYVLLLLVVVVIIIV\n'
+        '>d\nYYNDCQEGHILKMFPSTWYVLLLLVVVVIILM\n'
+    )
+    # 1. LG+C60 exact cross-check against IQ-TREE 2 LG+FMIX{C60pi1..60}.
+    subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', 'LG+C60', '--no-signals'], check=True)
+    outputs = engine.outputs(str(aa_src))
+    stats_c60 = engine.parse_stats(outputs)
+    assert stats_c60['mixture'] == 'C60'
+    pr_c60 = float(stats_c60['lnL'])
+
+    # 2. LG+C10+W must improve lnL over fixed LG+C10 and emit mixture_weights.
+    subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', 'LG+C10', '--no-signals'], check=True)
+    pr_c10_fixed = float(engine.parse_stats(outputs)['lnL'])
+    subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', 'LG+C10+W', '--no-signals'], check=True)
+    stats_w = engine.parse_stats(outputs)
+    pr_c10_w = float(stats_w['lnL'])
+    assert stats_w['mixture'] == 'C10+W'
+    assert 'mixture_weights' in stats_w
+    assert pr_c10_w > pr_c10_fixed + 1.0
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    if iqtree:
+        # Cross-check LG+C60 exact likelihood on fixed tree.
+        subprocess.run([exe, str(aa_src), '--datatype', 'aa', '--model', 'LG+C60', '--no-signals'], check=True)
+        pr_c60 = float(engine.parse_stats(outputs)['lnL'])
+        dat_file = ROOT / 'phyrust' / 'matrices' / 'c60.dat'
+        weights = [line.split()[0] for line in dat_file.read_text(encoding='utf-8').splitlines() if line.strip()]
+        fmix = ','.join(f'C60pi{i+1}:1:{w}' for i, w in enumerate(weights))
+        prefix = str(tmp_path / 'iq_c60')
+        subprocess.run(
+            [iqtree, '-s', str(aa_src), '-m', f'LG+FMIX{{{fmix}}}',
+             '-te', outputs.tree, '-blfix', '-pre', prefix, '-redo', '-quiet'],
+            capture_output=True, text=True, check=True,
+        )
+        iq_txt = Path(prefix + '.iqtree').read_text(encoding='utf-8')
+        iq_c60 = next(float(line.split(':')[1].split()[0]) for line in iq_txt.splitlines()
+                      if line.startswith('Log-likelihood of the tree:'))
+        assert pr_c60 == pytest.approx(iq_c60, abs=2e-3), f'LG+C60: PhyRust={pr_c60} vs IQ-TREE={iq_c60}'
+
+
+def test_pmsf_and_sitefreq_verified_against_iqtree(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    aa_src = tmp_path / 'pmsf_test.fa'
+    aa_src.write_text(
+        '>a\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK\n'
+        '>b\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVD\n'
+        '>c\nMKTAYVAKQRQISFVKSNFSRQLEERLGLIEVQVPILSRVGDGTQDNLTGAEKAVQVKVK\n'
+        '>d\nMKTAYVAKQRQISFVKSNFSRQLEERLGLIEVQVPILSRVGDGTQDNLTGAEKAVQVKVD\n'
+        '>e\nMRTAYVAKQRQITFVKSNFSRQLDERLGLIEVQVPILSRVGEGTQDNLTGAEKAVQVKIK\n'
+    )
+    params = dict(datatype='aa', model='LG+C20+G4+PMSF', support_method='abayes', mpi_np='2')
+    assert not engine.validate(params, paths)
+    subprocess.run(engine.command(exe, str(aa_src), params), check=True)
+    outputs = engine.outputs(str(aa_src))
+    stats = engine.parse_stats(outputs)
+    assert stats['pmsf'] == 'true'
+    assert stats['support_scale'] == 'fraction'
+    sf_path = Path(str(aa_src) + '.phyrust.sitefreq')
+    assert sf_path.is_file()
+    sf_lines = [l for l in sf_path.read_text(encoding='utf-8').splitlines() if l.strip()]
+    assert len(sf_lines) == 60
+    pr_ll = float(stats['lnL'])
+    alpha = float(stats['gamma'])
+
+    # Reload exported .sitefreq via --sitefreq and verify identical likelihood.
+    aa_copy = tmp_path / 'pmsf_reload.fa'
+    aa_copy.write_text(aa_src.read_text(encoding='utf-8'), encoding='utf-8')
+    subprocess.run(
+        [exe, str(aa_copy), '--datatype', 'aa', '--model', 'LG+G4', '--sitefreq', str(sf_path), '--no-signals'],
+        check=True,
+    )
+    reload_ll = float(engine.parse_stats(engine.outputs(str(aa_copy)))['lnL'])
+    assert reload_ll == pytest.approx(pr_ll, abs=1e-2)
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    if iqtree:
+        prefix = str(tmp_path / 'iq_pmsf')
+        subprocess.run(
+            [iqtree, '-s', str(aa_src), '-m', f'LG+G4{{{alpha:.8f}}}',
+             '-fs', str(sf_path), '-te', outputs.tree, '-blfix', '-pre', prefix, '-redo', '-quiet'],
+            capture_output=True, text=True, check=True,
+        )
+        iq_txt = Path(prefix + '.iqtree').read_text(encoding='utf-8')
+        iq_ll = next(float(line.split(':')[1].split()[0]) for line in iq_txt.splitlines()
+                     if line.startswith('Log-likelihood of the tree:'))
+        assert pr_ll == pytest.approx(iq_ll, abs=1e-3), f'PMSF: PhyRust={pr_ll} vs IQ-TREE={iq_ll}'
+
+
+def test_greedy_partition_merging_cli(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    at_a = 'AAATTTAAATAAATTTTAAA' * 2
+    at_b = 'AAATTTAAATAAATTTTAAA' * 2
+    at_c = 'AAATTTAAATAAATTTTATT' * 2
+    at_d = 'AAATTTAAATAAATTTTATT' * 2
+    gc_a = 'CCCGGGCCCGCCCGGGGCCC' * 2
+    gc_b = 'CCCGGGCCCGCCCGGGGCCG' * 2
+    gc_c = 'GGGCCCGGGCGGGCCCCGGG' * 2
+    gc_d = 'GGGCCCGGGCGGGCCCCGGC' * 2
+    dna_src = tmp_path / 'merge_test.fa'
+    dna_src.write_text(
+        f'>a\n{at_a}{at_a}{gc_a}\n>b\n{at_b}{at_b}{gc_b}\n'
+        f'>c\n{at_c}{at_c}{gc_c}\n>d\n{at_d}{at_d}{gc_d}\n',
+        encoding='utf-8',
+    )
+    parts_file = tmp_path / 'parts.txt'
+    parts_file.write_text(
+        'AUTO-FULL, g1 = 1-40\nAUTO-FULL, g2 = 41-80\nAUTO-FULL, g3 = 81-120\n',
+        encoding='utf-8',
+    )
+    params = dict(
+        datatype='nt', model='PARTITIONED', phyrust_partitions=str(parts_file),
+        phyrust_proportional=True, phyrust_merge=True, support_method='0', mpi_np='2',
+    )
+    assert not engine.validate(params, paths)
+    subprocess.run(engine.command(exe, str(dna_src), params), check=True)
+    stats = engine.parse_stats(engine.outputs(str(dna_src)))
+    assert stats['partition_merge'] == 'greedy-bic'
+    assert int(stats['initial_partitions']) == 3
+    assert int(stats['merged_partitions']) == 2
+    assert float(stats['merge_bic_after']) < float(stats['merge_bic_before'])
+    scheme = Path(str(dna_src) + '.phyrust.best_scheme.txt')
+    assert scheme.is_file()
+    scheme_lines = [l for l in scheme.read_text(encoding='utf-8').splitlines() if l.strip()]
+    assert len(scheme_lines) == 2
+
+
+def test_gcf_verified_against_iqtree(tmp_path):
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    # 5-taxon 4-locus alignment:
+    # locus1, locus2 support ((a,b),(c,d),e);
+    # locus3 supports ((a,c),(b,d),e) (discordant);
+    # locus4 has taxon e all-gaps (missing taxon, still decisive for (a,b)|(c,d)!).
+    l1 = dict(a='AAAAAACCCC', b='AAAAAACCCC', c='GGGGGGTTTT', d='GGGGGGTTTT', e='GGGGGGAAAA')
+    l2 = dict(a='TTTTTTGGGG', b='TTTTTTGGGG', c='CCCCCCAAAA', d='CCCCCCAAAA', e='CCCCCCTTTT')
+    l3 = dict(a='AAAAAACCCC', b='GGGGGGTTTT', c='AAAAAACCCC', d='GGGGGGTTTT', e='GGGGGGAAAA')
+    l4 = dict(a='AAAAAACCCC', b='AAAAAACCCC', c='GGGGGGTTTT', d='GGGGGGTTTT', e='----------')
+    dna_src = tmp_path / 'gcf_test.fa'
+    dna_src.write_text(
+        ''.join(f'>{t}\n{l1[t]}{l2[t]}{l3[t]}{l4[t]}\n' for t in ('a', 'b', 'c', 'd', 'e')),
+        encoding='utf-8',
+    )
+    parts_file = tmp_path / 'gcf_parts.txt'
+    parts_file.write_text(
+        'JC69, l1 = 1-10\nJC69, l2 = 11-20\nJC69, l3 = 21-30\nJC69, l4 = 31-40\n',
+        encoding='utf-8',
+    )
+    params = dict(
+        datatype='nt', model='PARTITIONED', phyrust_partitions=str(parts_file),
+        phyrust_gcf=True, support_method='0', mpi_np='2',
+    )
+    assert not engine.validate(params, paths)
+    subprocess.run(engine.command(exe, str(dna_src), params), check=True)
+    outputs = engine.outputs(str(dna_src))
+    stats = engine.parse_stats(outputs)
+    assert int(stats['gcf_loci']) == 4
+    loci_trees = Path(str(dna_src) + '.phyrust.loci.treefile')
+    assert loci_trees.is_file()
+    assert len([l for l in loci_trees.read_text(encoding='utf-8').splitlines() if l.strip()]) == 4
+    assert 'signals' in stats and len(stats['signals']) == 2
+    for row in stats['signals']:
+        assert 'gCF' in row and 'gDF1' in row and 'gDF2' in row and 'gDFP' in row and 'gN' in row
+        assert row['gN'] >= 3
+        assert row['gCF'] + row['gDF1'] + row['gDF2'] + row['gDFP'] == pytest.approx(100.0, abs=1e-3)
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    if iqtree:
+        prefix = str(tmp_path / 'iq_gcf')
+        subprocess.run(
+            [iqtree, '-t', outputs.tree, '--gcf', str(loci_trees), '--prefix', prefix, '-redo', '-quiet'],
+            capture_output=True, text=True, check=True,
+        )
+        stat_path = Path(prefix + '.cf.stat')
+        iq_rows = []
+        for line in stat_path.read_text(encoding='utf-8').splitlines():
+            if not line.strip() or line.startswith('#') or line.startswith('ID'):
+                continue
+            cols = line.split('\t')
+            iq_rows.append((float(cols[1]), float(cols[3]), float(cols[5]), float(cols[7]), int(cols[9])))
+        pr_rows = sorted(
+            (r['gCF'], sorted((r['gDF1'], r['gDF2'])), r['gDFP'], r['gN'])
+            for r in stats['signals']
+        )
+        iq_norm = sorted((cf, sorted((d1, d2)), dfp, gn) for cf, d1, d2, dfp, gn in iq_rows)
+        assert len(pr_rows) == len(iq_norm)
+        for pr, iq in zip(pr_rows, iq_norm):
+            assert pr[0] == pytest.approx(iq[0], abs=0.05), f'gCF {pr} vs {iq}'
+            assert pr[1][0] == pytest.approx(iq[1][0], abs=0.05), f'gDF {pr} vs {iq}'
+            assert pr[1][1] == pytest.approx(iq[1][1], abs=0.05), f'gDF {pr} vs {iq}'
+            assert pr[2] == pytest.approx(iq[2], abs=0.05), f'gDFP {pr} vs {iq}'
+            assert pr[3] == iq[3], f'gN {pr} vs {iq}'
+
+
+def test_asr_verified_against_iqtree(tmp_path):
+    from Bio import Phylo
+
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    def parse_state(path):
+        rows = {}
+        for line in Path(path).read_text(encoding='utf-8').splitlines():
+            if not line.strip() or line.startswith('#') or line.startswith('Node\t'):
+                continue
+            cols = line.split('\t')
+            rows[(cols[0], int(cols[1]))] = [float(x) for x in cols[3:]]
+        return rows
+
+    def node_signatures(nwk_path):
+        t = Phylo.read(str(nwk_path), 'newick')
+        all_tips = {c.name for c in t.get_terminals()}
+        sigs = {}
+        for c in t.get_nonterminals():
+            if not c.name:
+                continue
+            parts = []
+            child_tips = set()
+            for ch in c.clades:
+                s = frozenset(x.name for x in ch.get_terminals())
+                parts.append(s)
+                child_tips |= s
+            rem = frozenset(all_tips - child_tips)
+            if rem:
+                parts.append(rem)
+            sigs[frozenset(parts)] = c.name
+        return sigs
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+    cases = [
+        ('dna', 'nt', 'JC69+G4',
+         '>a\nACGTACGTAAAACCCC\n>b\nACGTACGTAAGACCCC\n>c\nTGCAACGTGGGGCCCC\n>d\nTGCAACGTGGGGCCCT\n>e\nTTCAACGTGGGGTTCT\n'),
+        ('aa', 'aa', 'LG+G4',
+         '>a\nMKTAYIAKQRQISFV\n>b\nMKTAYIAKQRQISFD\n>c\nMKTAYVAKQRQISFV\n>d\nMKTAYVAKQRQISFD\n>e\nMRTAYVAKQRQITFV\n'),
+    ]
+    for tag, dt, model, fa in cases:
+        src = tmp_path / f'{tag}_asr.fa'
+        src.write_text(fa, encoding='utf-8')
+        params = dict(datatype=dt, model=model, phyrust_asr=True, support_method='0', mpi_np='2')
+        assert not engine.validate(params, paths)
+        subprocess.run(engine.command(exe, str(src), params), check=True)
+        outputs = engine.outputs(str(src))
+        stats = engine.parse_stats(outputs)
+        assert int(stats['asr_nodes']) == 3
+        state_file = Path(str(src) + '.phyrust.state')
+        asr_fa = Path(str(src) + '.phyrust.asr.fa')
+        asr_tree = Path(str(src) + '.phyrust.asr.treefile')
+        assert state_file.is_file() and asr_fa.is_file() and asr_tree.is_file()
+        if iqtree:
+            alpha = float(stats['gamma'])
+            base = model.split('+')[0]
+            pre = str(tmp_path / f'iq_asr_{tag}')
+            subprocess.run(
+                [iqtree, '-s', str(src), '-m', f'{base}+G4{{{alpha:.8f}}}',
+                 '-te', outputs.tree, '-blfix', '-asr', '-pre', pre, '-redo', '-quiet'],
+                capture_output=True, text=True, check=True,
+            )
+            pr_sigs = node_signatures(asr_tree)
+            iq_sigs = node_signatures(pre + '.treefile')
+            pr_st = parse_state(state_file)
+            iq_st = parse_state(pre + '.state')
+            n_sites = len(fa.splitlines()[1])
+            for sig, pr_name in pr_sigs.items():
+                iq_name = iq_sigs[sig]
+                for site in range(1, n_sites + 1):
+                    assert pr_st[(pr_name, site)] == pytest.approx(iq_st[(iq_name, site)], abs=1e-4)
+
+
+def test_ml_frequencies_fo_dna_and_protein(tmp_path):
+    """+FO optimizes equilibrium frequencies by ML and matches IQ-TREE 2."""
+    import re
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+    assert 'GTR+FO+G4' in engine.models('nt')
+    assert 'LG+FO+G4' in engine.models('aa')
+    assert 'LGWAG+FO' not in engine.models('aa')
+    assert 'JC69+FO' not in engine.models('nt')
+
+    iqtree = ENGINES['iqtree'].executable({}, paths)
+
+    dna = tmp_path / 'dna_fo.fa'
+    dna.write_text(
+        '>t1\n' + 'ACGTACGTAAAACCCCGGGGTTTTACGTACGT' * 4 + '\n'
+        '>t2\n' + 'ACGTACGTAAGACCCCGGAGTTTTACGTACGA' * 4 + '\n'
+        '>t3\n' + 'ACATACGTAAAACCCCGAAGTTTCACGTACGT' * 4 + '\n'
+        '>t4\n' + 'TGCAACGTGGGGCCCCTTAATTTTGCATACGT' * 4 + '\n'
+        '>t5\n' + 'TGCAACGTGGGGCCCTTTAATTTCGCATACGA' * 4 + '\n',
+        encoding='utf-8',
+    )
+    ll_emp = None
+    ll_fo = None
+    for model in ('GTR+G4', 'GTR+FO+G4'):
+        params = dict(datatype='nt', model=model, support_method='0', mpi_np='2')
+        assert not engine.validate(params, paths)
+        subprocess.run(engine.command(exe, str(dna), params), check=True)
+        stats = engine.parse_stats(engine.outputs(str(dna)))
+        assert stats['model'] == model
+        if model == 'GTR+G4':
+            ll_emp = float(stats['lnL'])
+        else:
+            ll_fo = float(stats['lnL'])
+    assert ll_fo >= ll_emp - 1e-4
+
+    aa = tmp_path / 'aa_fo.fa'
+    aa.write_text(
+        '>a\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ\n'
+        '>b\nMKTAYIAKQRQISFVKSQFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ\n'
+        '>c\nMKTAYVAKQRQISFVKSQFSRQLEERLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRK\n'
+        '>d\nMRTAYVAKQRQISFVKSQFSRQLEERLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFDVVHSLAKWKRK\n'
+        '>e\nMRTAYVAKQRQITFVKSHFSRQLEDRLGLIDVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFDVVHSLAQWKRK\n',
+        encoding='utf-8',
+    )
+    subprocess.run(engine.command(exe, str(aa), dict(datatype='aa', model='LG+F+G4', support_method='0', mpi_np='2')), check=True)
+    ll_aa_f = float(engine.parse_stats(engine.outputs(str(aa)))['lnL'])
+    subprocess.run(engine.command(exe, str(aa), dict(datatype='aa', model='LG+FO+G4', support_method='0', mpi_np='2')), check=True)
+    ll_aa_fo = float(engine.parse_stats(engine.outputs(str(aa)))['lnL'])
+    assert ll_aa_fo >= ll_aa_f - 1e-4
+    if iqtree:
+        pre = str(tmp_path / 'iq_aa_fo')
+        subprocess.run(
+            [iqtree, '-s', str(aa), '-m', 'LG+FO+G4', '-te', engine.outputs(str(aa)).tree,
+             '-pre', pre, '-redo', '-quiet'],
+            capture_output=True, text=True, check=True,
+        )
+        txt = Path(pre + '.iqtree').read_text(encoding='utf-8')
+        m = re.search(r'Log-likelihood of the tree:\s*([-\d.]+)', txt)
+        assert m is not None
+        iq_ll = float(m.group(1))
+        assert ll_aa_fo >= iq_ll - 5e-2
+        assert abs(ll_aa_fo - iq_ll) < 0.2
+
+
+def test_ufboot_dna_protein_and_pmsf(tmp_path):
+    """UFBoot (--support ufb) produces 1000 RELL trees, high true-clade support, and works on PMSF."""
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    # Contract: ufb allowed on DNA/AA/PMSF, rejected on UNREST.
+    assert not engine.validate(
+        dict(datatype='nt', model='GTR+FO+G4', support_method='ufb',
+             bootstrap_replicates='1000', mpi_np='2', phyrust_path=__file__),
+        paths,
+    )
+    assert engine.validate(
+        dict(datatype='nt', model='UNREST+G4', support_method='ufb',
+             bootstrap_replicates='1000', mpi_np='2', phyrust_path=__file__),
+        paths,
+    )
+
+    dna = tmp_path / 'ufb_dna.fa'
+    dna.write_text(
+        '>a\nAAAAAAAAAAAAAAAACCCCCCCCCCCCCCCCGGGGGGGGGGGGGGGG\n'
+        '>b\nAAAAAAAAAAAAAAAACCCCCCCCCCCCCCCCGGGGGGGGGGGGGGGG\n'
+        '>c\nTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAACCCCCCCCCCCCCC\n'
+        '>d\nTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAACCCCCCCCCCCCCC\n'
+        '>e\nGGGGGGGGGGGGGGGGTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAA\n'
+        '>f\nGGGGGGGGGGGGGGGGTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAA\n',
+        encoding='utf-8',
+    )
+    params = dict(datatype='nt', model='GTR+G4', support_method='ufb',
+                  bootstrap_replicates='1000', mpi_np='2')
+    subprocess.run(engine.command(exe, str(dna), params), check=True)
+    outputs = engine.outputs(str(dna))
+    stats = engine.parse_stats(outputs)
+    assert stats['support_method'] == 'ufb'
+    assert int(stats['bootstrap']) == 1000
+    assert int(stats['ufboot_trees']) >= 3
+    assert float(stats['ufboot_corr']) >= 0.90
+    boot_list = list(Phylo.parse(outputs.boot_trees, 'newick'))
+    assert len(boot_list) == 1000
+    tree = Phylo.read(outputs.tree, 'newick')
+    confs = [float(n.confidence) for n in tree.get_nonterminals() if n.confidence is not None]
+    assert len(confs) == 3 and all(c >= 95.0 for c in confs)
+
+    # PMSF + UFBoot in one command.
+    aa = tmp_path / 'ufb_pmsf.fa'
+    aa.write_text(
+        '>a\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNL\n'
+        '>b\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNL\n'
+        '>c\nWWWWWWWWWWWWWWWWYYYYYYYYYYYYYYYYFFFFFFFFFFFFFFFF\n'
+        '>d\nWWWWWWWWWWWWWWWWYYYYYYYYYYYYYYYYFFFFFFFFFFFFFFFF\n'
+        '>e\nDDDDDDDDDDDDDDDDEEEEEEEEEEEEEEEEKKKKKKKKKKKKKKKK\n'
+        '>f\nDDDDDDDDDDDDDDDDEEEEEEEEEEEEEEEEKKKKKKKKKKKKKKKK\n',
+        encoding='utf-8',
+    )
+    pmsf_params = dict(datatype='aa', model='LG+C10+G4+PMSF', support_method='ufb',
+                       bootstrap_replicates='500', mpi_np='2')
+    assert not engine.validate(dict(pmsf_params, phyrust_path=__file__), paths)
+    subprocess.run(engine.command(exe, str(aa), pmsf_params), check=True)
+    p_out = engine.outputs(str(aa))
+    p_stats = engine.parse_stats(p_out)
+    assert p_stats['pmsf'] == 'true' and p_stats['support_method'] == 'ufb'
+    assert int(p_stats['bootstrap']) == 500
+    assert len(list(Phylo.parse(p_out.boot_trees, 'newick'))) == 500
+    p_tree = Phylo.read(p_out.tree, 'newick')
+    p_confs = [float(n.confidence) for n in p_tree.get_nonterminals() if n.confidence is not None]
+    assert len(p_confs) == 3 and all(c >= 95.0 for c in p_confs)
+
+
+def test_dual_shalrt_ufb_evaluate_test_trees_and_extended_models(tmp_path):
+    """Verify SH-aLRT+UFBoot dual labels, --seed, --tree/--evaluate, --test-trees, new DNA models, and --matrix."""
+    engine = ENGINES['phyrust']
+    paths = AppPaths(str(ROOT), str(tmp_path))
+    exe = engine.executable({}, paths)
+    if not exe:
+        pytest.skip('build PhyRust into bin/ first')
+
+    # Verify model catalog includes new reversible DNA models, +I+R, and CUSTOM.
+    nt_models = set(engine.models('nt'))
+    for m in ('K81+G4', 'K81UF+FO+G4', 'TIM2+G4', 'TIM3+I+R3', 'TVM+FO+I+G4', 'SYM+R4', 'GTR+I+R4'):
+        assert m in nt_models
+    assert 'CUSTOM+G4' in engine.models('aa')
+
+    dna = tmp_path / 'ext.fa'
+    dna.write_text(
+        '>a\nAAAAAAAAAAAAAAAACCCCCCCCCCCCCCCCGGGGGGGGGGGGGGGG\n'
+        '>b\nAAAAAAAAAAAAAAAACCCCCCCCCCCCCCCCGGGGGGGGGGGGGGGA\n'
+        '>c\nTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAACCCCCCCCCCCCCC\n'
+        '>d\nTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAAAACCCCCCCCCCCCCG\n'
+        '>e\nGGGGGGGGGGGGGGGGTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAA\n'
+        '>f\nGGGGGGGGGGGGGGGGTTTTTTTTTTTTTTTTAAAAAAAAAAAAAAAT\n',
+        encoding='utf-8',
+    )
+    # 1. Dual SH-aLRT + UFBoot + --seed under TIM2+G4.
+    params = dict(datatype='nt', model='TIM2+G4', support_method='sh-alrt+ufb',
+                  bootstrap_replicates='500', phyrust_seed='77', mpi_np='2')
+    assert not engine.validate(dict(params, phyrust_path=__file__), paths)
+    subprocess.run(engine.command(exe, str(dna), params), check=True)
+    outputs = engine.outputs(str(dna))
+    nwk = Path(outputs.tree).read_text(encoding='utf-8').strip()
+    assert '/' in nwk
+    stats = engine.parse_stats(outputs)
+    assert stats['support_method'] == 'sh-alrt+ufb' and stats['seed'] == '77'
+
+    # 2. Fixed-tree evaluation (--tree --evaluate) + user topology test set (--test-trees).
+    t_fixed = tmp_path / 'fixed.nwk'
+    t_fixed.write_text(nwk + '\n', encoding='utf-8')
+    t_bad = nwk.replace('a:', '__X__:').replace('c:', 'a:').replace('__X__:', 'c:')
+    t_set = tmp_path / 'cands.nwk'
+    t_set.write_text(nwk + '\n' + t_bad + '\n', encoding='utf-8')
+    eval_params = dict(datatype='nt', model='TVM+I+R2', support_method='0',
+                       phyrust_tree=str(t_fixed), phyrust_evaluate=True,
+                       phyrust_test_trees=str(t_set), mpi_np='2')
+    assert not engine.validate(dict(eval_params, phyrust_path=__file__), paths)
+    subprocess.run(engine.command(exe, str(dna), eval_params), check=True)
+    eval_stats = engine.parse_stats(outputs)
+    assert eval_stats['evaluated_tree'] == 'true'
+    assert int(eval_stats['tested_trees']) == 2
+    assert len(eval_stats['topology_tests']) == 2
+    assert eval_stats['topology_tests'][0]['p_AU'] > eval_stats['topology_tests'][1]['p_AU']
+
+    # 3. Custom PAML matrix (--matrix) matches embedded LG exactly.
+    aa = tmp_path / 'aa_custom.fa'
+    aa.write_text(
+        '>a\nMKTAYIAKQRQISFV\n>b\nMKTAYIAKQRQISFD\n>c\nMKTAYVAKQRQISFV\n>d\nMKTAYVAKQRQISFD\n',
+        encoding='utf-8',
+    )
+    lg_dat = ROOT / 'phyrust' / 'matrices' / 'lg.dat'
+    subprocess.run(engine.command(exe, str(aa), dict(datatype='aa', model='LG+G4', support_method='0', mpi_np='1')), check=True)
+    ll_lg = float(engine.parse_stats(engine.outputs(str(aa)))['lnL'])
+    cust_params = dict(datatype='aa', model='CUSTOM+G4', phyrust_matrix=str(lg_dat), support_method='0', mpi_np='1')
+    assert not engine.validate(dict(cust_params, phyrust_path=__file__), paths)
+    subprocess.run(engine.command(exe, str(aa), cust_params), check=True)
+    ll_cust = float(engine.parse_stats(engine.outputs(str(aa)))['lnL'])
+    assert ll_cust == pytest.approx(ll_lg, abs=1e-7)
