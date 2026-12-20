@@ -84,7 +84,7 @@ def _highlights(version, suffix, notes_dir):
 
 def release_notes(version, manifest, notes_dir=NOTES_DIR):
     """English, then Russian: the version's highlights, downloads and bundled programs."""
-    rows = ['| PhyRust | 0.18.0 | 0.18.0 |']
+    rows = ['| PhyRust | 0.19.0 | 0.19.0 |']
     for name, label in TOOL_NAMES.items():
         # '2.0.3 (native build, ...)' -> '2.0.3': the build notes are in the text above
         cells = [manifest[section].get(name, {}).get('version', '—').split(' (')[0]

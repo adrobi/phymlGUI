@@ -27,7 +27,7 @@
 
 ### 3. PhyRust — встроенный филогенетический движок на Rust
 
-**PhyRust** (`0.18.0`) — автономный нативный бинарник (~5 МБ) на Rust без зависимостей от OpenMPI, OpenMP DLL или внешних библиотек, встроенный прямо в phymlGUI.
+**PhyRust** (`0.19.0`) — автономный нативный бинарник (~5 МБ) на Rust без зависимостей от OpenMPI, OpenMP DLL или внешних библиотек, встроенный прямо в phymlGUI.
 
 **В чём научная ценность PhyRust:** в повседневной филогенетике исследователям обычно приходится выбирать между **RAxML-NG** (высокая скорость поиска, но нет `UFBoot`, `SH-aLRT`, профильных смесей `C10–C60`/PMSF, укоренения `UNREST`, встроенного ModelFinder и факторов согласованности) и **IQ-TREE 2** (богатые модели, `UFBoot2` и диагностика, но заметно медленнее на эмпирических белках и требует многошаговых CLI-пайплайнов для `PMSF` и `sCF`). PhyRust объединяет оба подхода в одном воспроизводимом кроссплатформенном бинарнике:
 
@@ -119,7 +119,7 @@
 
 ```bash
 phymlgui-cli.exe --file data.fasta                  # пакет для Windows
-./phymlGUI-2.1.0-x86_64.AppImage --batch folder/    # пакет для Linux
+./phymlGUI-2.3.0-x86_64.AppImage --batch folder/    # пакет для Linux
 python phymlgui.py --file data.fasta --config preset.json
 ```
 
@@ -139,7 +139,7 @@ python phymlgui.py --file data.fasta --config preset.json
 
 | Программа | Windows | Linux |
 | --- | --- | --- |
-| [PhyRust](phyrust/) | 0.18.0 (нативный, без зависимостей) | 0.18.0 (нативный, без зависимостей) |
+| [PhyRust](phyrust/) | 0.19.0 (нативный, без зависимостей) | 0.19.0 (нативный, без зависимостей) |
 | [PhyML](https://github.com/stephaneguindon/phyml) | 3.3, MPI-сборка | 3.3.20260528, последовательная и MPI-сборки |
 | [IQ-TREE](https://github.com/iqtree/iqtree2) | 2.4.0 | 2.4.0 |
 | [MUSCLE](https://github.com/rcedgar/muscle) | 5.3 | 5.3 |

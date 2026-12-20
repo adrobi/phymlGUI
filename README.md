@@ -27,7 +27,7 @@ Open-source desktop tool for building maximum-likelihood phylogenetic trees from
 
 ### 3. PhyRust — built-in Rust phylogenetic engine
 
-**PhyRust** (`0.18.0`) is a zero-dependency, single-binary (~5 MB) Rust ML engine bundled directly with phymlGUI — no OpenMPI, OpenMP DLLs, or external runtime required.
+**PhyRust** (`0.19.0`) is a zero-dependency, single-binary (~5 MB) Rust ML engine bundled directly with phymlGUI — no OpenMPI, OpenMP DLLs, or external runtime required.
 
 **Why PhyRust matters scientifically:** in everyday phylogenetics, researchers typically have to choose between **RAxML-NG** (raw search speed, but no `UFBoot`, no `SH-aLRT`, no `C10–C60`/PMSF profile mixtures, no `UNREST` rooting, and no built-in model selection or concordance factors) and **IQ-TREE 2** (rich models, `UFBoot2`, and diagnostics, but significantly slower on empirical protein searches and requiring multi-step CLI pipelines for `PMSF` or `sCF`). PhyRust brings both worlds together in one reproducible, cross-platform binary:
 
@@ -119,7 +119,7 @@ The same pipeline without the window, for scripts and servers:
 
 ```bash
 phymlgui-cli.exe --file data.fasta                  # Windows package
-./phymlGUI-2.1.0-x86_64.AppImage --batch folder/    # Linux package
+./phymlGUI-2.3.0-x86_64.AppImage --batch folder/    # Linux package
 python phymlgui.py --file data.fasta --config preset.json
 ```
 
@@ -139,7 +139,7 @@ Bundled programs (in `bin/`, licences in `licenses/`):
 
 | Program | Windows | Linux |
 | --- | --- | --- |
-| [PhyRust](phyrust/) | 0.18.0 (native, zero-dep) | 0.18.0 (native, zero-dep) |
+| [PhyRust](phyrust/) | 0.19.0 (native, zero-dep) | 0.19.0 (native, zero-dep) |
 | [PhyML](https://github.com/stephaneguindon/phyml) | 3.3, MPI build | 3.3.20260528, serial and MPI builds |
 | [IQ-TREE](https://github.com/iqtree/iqtree2) | 2.4.0 | 2.4.0 |
 | [MUSCLE](https://github.com/rcedgar/muscle) | 5.3 | 5.3 |

@@ -4,7 +4,9 @@ All notable changes to phymlGUI are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [SemVer](https://semver.org/).
 
-## [2.3.0] — Unreleased
+## [2.3.0] — 2026-12-20
+
+Major release shipping **PhyRust 0.19.0** alongside full GUI integration.
 
 ### Added
 - **Ultrafast Bootstrap (`--support ufb`) and Dual Publication Support (`--support sh-alrt+ufb`)** (UFBoot2-style; Minh et al., 2013; Hoang et al., 2018) with bootstrap-guided frontier expansion, constant-memory streaming RELL, deterministic polytomy tie-breaking, `.phyrust.boot` export, and dual `SH-aLRT/UFBoot` branch labels across DNA, protein, FreeRate, `+C10/+C20/+C60`, `PARTITIONED`, and `+PMSF` models (1.8×–10.5× faster than IQ-TREE 2 `-bb 1000`, `r = 0.988–1.000`, `MAE = 0.0%–1.6%`).
