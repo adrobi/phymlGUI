@@ -1,7 +1,15 @@
-//! Runtime-selected SIMD protein kernels (x86_64 AVX2/FMA and ARM64 NEON)
+//! Runtime-selected SIMD protein and DNA kernels (x86_64 AVX2/FMA and ARM64 NEON)
 //! with portable scalar fallbacks. The rest of the binary retains the baseline
 //! target, including machines without OS support for YMM state.
 use std::sync::OnceLock;
+
+/// Exact power-of-two lazy rescaling constants:
+/// keeps every internal node partial max in `[1e-50, 1.0]` so pairwise products stay
+/// `>= 1e-100` (208 orders of magnitude above `f64` subnormal underflow) while skipping
+/// >99.9% of `ln()` and division operations with zero mantissa rounding error.
+pub const SCALE_THRESHOLD: f64 = 1.0e-50;
+pub const SCALE_UP: f64 = f64::from_bits((1023_u64 + 170) << 52); // exact 2^170
+pub const LOG_SCALE_UP: f64 = 170.0 * std::f64::consts::LN_2;
 
 pub fn enabled() -> bool {
     static USE: OnceLock<bool> = OnceLock::new();
@@ -612,10 +620,705 @@ unsafe fn accumulate_fused_neon(
     valid
 }
 
+/// 4-state DNA matrix-vector batch multiply: `y[j] = a * x[j]` for column-major 4x4 `a`.
+pub fn dna_mat_mul_4(a: &[f64; 16], x: &[[f64; 4]], y: &mut [[f64; 4]]) {
+    assert_eq!(x.len(), y.len());
+    #[cfg(target_arch = "x86_64")]
+    if enabled() {
+        // SAFETY: AVX2+FMA feature check above covers the entire target-feature function.
+        unsafe {
+            dna_mat_mul_4_avx2(a, x, y);
+        }
+        return;
+    }
+    dna_mat_mul_4_portable(a, x, y);
+}
+
+fn dna_mat_mul_4_portable(a: &[f64; 16], x: &[[f64; 4]], y: &mut [[f64; 4]]) {
+    for (xv, yv) in x.iter().zip(y.iter_mut()) {
+        let [x0, x1, x2, x3] = *xv;
+        for i in 0..4 {
+            yv[i] = a[i] * x0 + a[4 + i] * x1 + a[8 + i] * x2 + a[12 + i] * x3;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dna_mat_mul_4_avx2(a: &[f64; 16], x: &[[f64; 4]], y: &mut [[f64; 4]]) {
+    use std::arch::x86_64::*;
+    // SAFETY: `a` has 16 f64s (4 columns of 4); `x` and `y` have identical lengths of `[f64; 4]`.
+    unsafe {
+        let c0 = _mm256_loadu_pd(a.as_ptr());
+        let c1 = _mm256_loadu_pd(a.as_ptr().add(4));
+        let c2 = _mm256_loadu_pd(a.as_ptr().add(8));
+        let c3 = _mm256_loadu_pd(a.as_ptr().add(12));
+        for (xv, yv) in x.iter().zip(y.iter_mut()) {
+            let r = _mm256_fmadd_pd(
+                c3,
+                _mm256_set1_pd(xv[3]),
+                _mm256_fmadd_pd(
+                    c2,
+                    _mm256_set1_pd(xv[2]),
+                    _mm256_fmadd_pd(
+                        c1,
+                        _mm256_set1_pd(xv[1]),
+                        _mm256_mul_pd(c0, _mm256_set1_pd(xv[0])),
+                    ),
+                ),
+            );
+            _mm256_storeu_pd(yv.as_mut_ptr(), r);
+        }
+    }
+}
+
+#[inline(always)]
+fn rescale_dna_lazy(v: &mut [f64; 4], sc: &mut f64) {
+    let mut mx = v[0].max(v[1]).max(v[2].max(v[3]));
+    if mx > 0.0 && mx < SCALE_THRESHOLD {
+        while mx < SCALE_THRESHOLD {
+            v[0] *= SCALE_UP;
+            v[1] *= SCALE_UP;
+            v[2] *= SCALE_UP;
+            v[3] *= SCALE_UP;
+            mx *= SCALE_UP;
+            *sc -= LOG_SCALE_UP;
+        }
+    }
+}
+
+/// Fused DNA leaf-leaf pruning with power-of-two lazy threshold scaling.
+pub fn dna_combine_leaf_leaf(
+    lut1: &[[f64; 4]; 16],
+    lut2: &[[f64; 4]; 16],
+    r1: &[u8],
+    r2: &[u8],
+    out: &mut [[f64; 4]],
+    scale: &mut [f64],
+) {
+    let n = out.len();
+    debug_assert_eq!(r1.len(), n);
+    debug_assert_eq!(r2.len(), n);
+    debug_assert_eq!(scale.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if enabled() {
+        // SAFETY: AVX2+FMA feature check above covers the entire target-feature function.
+        unsafe {
+            dna_combine_leaf_leaf_avx2(lut1, lut2, r1, r2, out, scale);
+        }
+        return;
+    }
+    dna_combine_leaf_leaf_portable(lut1, lut2, r1, r2, out, scale);
+}
+
+fn dna_combine_leaf_leaf_portable(
+    lut1: &[[f64; 4]; 16],
+    lut2: &[[f64; 4]; 16],
+    r1: &[u8],
+    r2: &[u8],
+    out: &mut [[f64; 4]],
+    scale: &mut [f64],
+) {
+    for j in 0..out.len() {
+        let a = lut1[r1[j] as usize];
+        let b = lut2[r2[j] as usize];
+        let mut x = [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]];
+        let mut sc = 0.0;
+        rescale_dna_lazy(&mut x, &mut sc);
+        out[j] = x;
+        scale[j] = sc;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dna_combine_leaf_leaf_avx2(
+    lut1: &[[f64; 4]; 16],
+    lut2: &[[f64; 4]; 16],
+    r1: &[u8],
+    r2: &[u8],
+    out: &mut [[f64; 4]],
+    scale: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: indices are bounded by `n` and LUT masks are in `0..16`.
+    unsafe {
+        let v_thresh = _mm256_set1_pd(SCALE_THRESHOLD);
+        for j in 0..out.len() {
+            let a = _mm256_loadu_pd(lut1.get_unchecked(*r1.get_unchecked(j) as usize).as_ptr());
+            let b = _mm256_loadu_pd(lut2.get_unchecked(*r2.get_unchecked(j) as usize).as_ptr());
+            let x = _mm256_mul_pd(a, b);
+            _mm256_storeu_pd(out.get_unchecked_mut(j).as_mut_ptr(), x);
+            let mut sc = 0.0;
+            if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(x, v_thresh)) == 0xF {
+                rescale_dna_lazy(out.get_unchecked_mut(j), &mut sc);
+            }
+            *scale.get_unchecked_mut(j) = sc;
+        }
+    }
+}
+
+/// Fused DNA leaf-internal pruning with power-of-two lazy threshold scaling.
+#[allow(clippy::too_many_arguments)]
+pub fn dna_combine_leaf_node(
+    lut: &[[f64; 4]; 16],
+    mat: &[f64; 16],
+    rl: &[u8],
+    child: &[[f64; 4]],
+    child_scale: &[f64],
+    out: &mut [[f64; 4]],
+    scale: &mut [f64],
+) {
+    let n = out.len();
+    debug_assert_eq!(rl.len(), n);
+    debug_assert_eq!(child.len(), n);
+    debug_assert_eq!(child_scale.len(), n);
+    debug_assert_eq!(scale.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if enabled() {
+        // SAFETY: AVX2+FMA feature check above covers the entire target-feature function.
+        unsafe {
+            dna_combine_leaf_node_avx2(lut, mat, rl, child, child_scale, out, scale);
+        }
+        return;
+    }
+    dna_combine_leaf_node_portable(lut, mat, rl, child, child_scale, out, scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dna_combine_leaf_node_portable(
+    lut: &[[f64; 4]; 16],
+    mat: &[f64; 16],
+    rl: &[u8],
+    child: &[[f64; 4]],
+    child_scale: &[f64],
+    out: &mut [[f64; 4]],
+    scale: &mut [f64],
+) {
+    for j in 0..out.len() {
+        let [y0, y1, y2, y3] = child[j];
+        let l = lut[rl[j] as usize];
+        let mut x = [
+            l[0] * (mat[0] * y0 + mat[4] * y1 + mat[8] * y2 + mat[12] * y3),
+            l[1] * (mat[1] * y0 + mat[5] * y1 + mat[9] * y2 + mat[13] * y3),
+            l[2] * (mat[2] * y0 + mat[6] * y1 + mat[10] * y2 + mat[14] * y3),
+            l[3] * (mat[3] * y0 + mat[7] * y1 + mat[11] * y2 + mat[15] * y3),
+        ];
+        let mut sc = child_scale[j];
+        rescale_dna_lazy(&mut x, &mut sc);
+        out[j] = x;
+        scale[j] = sc;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dna_combine_leaf_node_avx2(
+    lut: &[[f64; 4]; 16],
+    mat: &[f64; 16],
+    rl: &[u8],
+    child: &[[f64; 4]],
+    child_scale: &[f64],
+    out: &mut [[f64; 4]],
+    scale: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: `mat` has 16 f64s, slices have matching length `n`, masks are in `0..16`.
+    unsafe {
+        let c0 = _mm256_loadu_pd(mat.as_ptr());
+        let c1 = _mm256_loadu_pd(mat.as_ptr().add(4));
+        let c2 = _mm256_loadu_pd(mat.as_ptr().add(8));
+        let c3 = _mm256_loadu_pd(mat.as_ptr().add(12));
+        let v_thresh = _mm256_set1_pd(SCALE_THRESHOLD);
+        for j in 0..out.len() {
+            let y = child.get_unchecked(j);
+            let p = _mm256_fmadd_pd(
+                c3,
+                _mm256_set1_pd(y[3]),
+                _mm256_fmadd_pd(
+                    c2,
+                    _mm256_set1_pd(y[2]),
+                    _mm256_fmadd_pd(
+                        c1,
+                        _mm256_set1_pd(y[1]),
+                        _mm256_mul_pd(c0, _mm256_set1_pd(y[0])),
+                    ),
+                ),
+            );
+            let l = _mm256_loadu_pd(lut.get_unchecked(*rl.get_unchecked(j) as usize).as_ptr());
+            let x = _mm256_mul_pd(p, l);
+            _mm256_storeu_pd(out.get_unchecked_mut(j).as_mut_ptr(), x);
+            let mut sc = *child_scale.get_unchecked(j);
+            if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(x, v_thresh)) == 0xF {
+                rescale_dna_lazy(out.get_unchecked_mut(j), &mut sc);
+            }
+            *scale.get_unchecked_mut(j) = sc;
+        }
+    }
+}
+
+/// Fused DNA internal-internal pruning with power-of-two lazy threshold scaling.
+#[allow(clippy::too_many_arguments)]
+pub fn dna_combine_node_node(
+    m1: &[f64; 16],
+    m2: &[f64; 16],
+    c1: &[[f64; 4]],
+    s1: &[f64],
+    c2: &[[f64; 4]],
+    s2: &[f64],
+    out: &mut [[f64; 4]],
+    scale: &mut [f64],
+) {
+    let n = out.len();
+    debug_assert_eq!(c1.len(), n);
+    debug_assert_eq!(s1.len(), n);
+    debug_assert_eq!(c2.len(), n);
+    debug_assert_eq!(s2.len(), n);
+    debug_assert_eq!(scale.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if enabled() {
+        // SAFETY: AVX2+FMA feature check above covers the entire target-feature function.
+        unsafe {
+            dna_combine_node_node_avx2(m1, m2, c1, s1, c2, s2, out, scale);
+        }
+        return;
+    }
+    dna_combine_node_node_portable(m1, m2, c1, s1, c2, s2, out, scale);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dna_combine_node_node_portable(
+    m1: &[f64; 16],
+    m2: &[f64; 16],
+    c1: &[[f64; 4]],
+    s1: &[f64],
+    c2: &[[f64; 4]],
+    s2: &[f64],
+    out: &mut [[f64; 4]],
+    scale: &mut [f64],
+) {
+    for j in 0..out.len() {
+        let [a0, a1, a2, a3] = c1[j];
+        let [b0, b1, b2, b3] = c2[j];
+        let mut x = [0.0; 4];
+        for i in 0..4 {
+            let p1 = m1[i] * a0 + m1[4 + i] * a1 + m1[8 + i] * a2 + m1[12 + i] * a3;
+            let p2 = m2[i] * b0 + m2[4 + i] * b1 + m2[8 + i] * b2 + m2[12 + i] * b3;
+            x[i] = p1 * p2;
+        }
+        let mut sc = s1[j] + s2[j];
+        rescale_dna_lazy(&mut x, &mut sc);
+        out[j] = x;
+        scale[j] = sc;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dna_combine_node_node_avx2(
+    m1: &[f64; 16],
+    m2: &[f64; 16],
+    c1: &[[f64; 4]],
+    s1: &[f64],
+    c2: &[[f64; 4]],
+    s2: &[f64],
+    out: &mut [[f64; 4]],
+    scale: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: `m1` and `m2` have 16 f64s and all slice lengths equal `out.len()`.
+    unsafe {
+        let a0 = _mm256_loadu_pd(m1.as_ptr());
+        let a1 = _mm256_loadu_pd(m1.as_ptr().add(4));
+        let a2 = _mm256_loadu_pd(m1.as_ptr().add(8));
+        let a3 = _mm256_loadu_pd(m1.as_ptr().add(12));
+        let b0 = _mm256_loadu_pd(m2.as_ptr());
+        let b1 = _mm256_loadu_pd(m2.as_ptr().add(4));
+        let b2 = _mm256_loadu_pd(m2.as_ptr().add(8));
+        let b3 = _mm256_loadu_pd(m2.as_ptr().add(12));
+        let v_thresh = _mm256_set1_pd(SCALE_THRESHOLD);
+        for j in 0..out.len() {
+            let u = c1.get_unchecked(j);
+            let v = c2.get_unchecked(j);
+            let p1 = _mm256_fmadd_pd(
+                a3,
+                _mm256_set1_pd(u[3]),
+                _mm256_fmadd_pd(
+                    a2,
+                    _mm256_set1_pd(u[2]),
+                    _mm256_fmadd_pd(
+                        a1,
+                        _mm256_set1_pd(u[1]),
+                        _mm256_mul_pd(a0, _mm256_set1_pd(u[0])),
+                    ),
+                ),
+            );
+            let p2 = _mm256_fmadd_pd(
+                b3,
+                _mm256_set1_pd(v[3]),
+                _mm256_fmadd_pd(
+                    b2,
+                    _mm256_set1_pd(v[2]),
+                    _mm256_fmadd_pd(
+                        b1,
+                        _mm256_set1_pd(v[1]),
+                        _mm256_mul_pd(b0, _mm256_set1_pd(v[0])),
+                    ),
+                ),
+            );
+            let x = _mm256_mul_pd(p1, p2);
+            _mm256_storeu_pd(out.get_unchecked_mut(j).as_mut_ptr(), x);
+            let mut sc = *s1.get_unchecked(j) + *s2.get_unchecked(j);
+            if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(x, v_thresh)) == 0xF {
+                rescale_dna_lazy(out.get_unchecked_mut(j), &mut sc);
+            }
+            *scale.get_unchecked_mut(j) = sc;
+        }
+    }
+}
+
+/// Fused 4-state DNA edge derivative accumulation (value, 1st and 2nd derivatives).
+/// Processes 4 patterns per AVX2 iteration via in-register 4x4 transpose.
+#[allow(clippy::too_many_arguments)]
+pub fn dna_edge_derivs(
+    coeff: &[[f64; 4]],
+    f0: &[f64; 4],
+    f1: &[f64; 4],
+    f2: &[f64; 4],
+    weights: &[f64],
+    probs: &mut [f64],
+    g: &mut [f64],
+    h: &mut [f64],
+) -> bool {
+    let n = coeff.len();
+    debug_assert_eq!(weights.len(), n);
+    debug_assert_eq!(probs.len(), n);
+    debug_assert_eq!(g.len(), n);
+    debug_assert_eq!(h.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if enabled() {
+        // SAFETY: AVX2+FMA feature check above covers the entire target-feature function.
+        return unsafe { dna_edge_derivs_avx2(coeff, f0, f1, f2, weights, probs, g, h) };
+    }
+    dna_edge_derivs_portable(coeff, f0, f1, f2, weights, probs, g, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dna_edge_derivs_portable(
+    coeff: &[[f64; 4]],
+    f0: &[f64; 4],
+    f1: &[f64; 4],
+    f2: &[f64; 4],
+    weights: &[f64],
+    probs: &mut [f64],
+    g: &mut [f64],
+    h: &mut [f64],
+) -> bool {
+    for j in 0..coeff.len() {
+        let c = coeff[j];
+        let vp = c[0] * f0[0] + c[1] * f0[1] + c[2] * f0[2] + c[3] * f0[3];
+        if !(vp > 0.0 && vp.is_finite()) {
+            return false;
+        }
+        let w = weights[j];
+        probs[j] += w * vp;
+        g[j] += w * (c[0] * f1[0] + c[1] * f1[1] + c[2] * f1[2] + c[3] * f1[3]);
+        h[j] += w * (c[0] * f2[0] + c[1] * f2[1] + c[2] * f2[2] + c[3] * f2[3]);
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dna_edge_derivs_avx2(
+    coeff: &[[f64; 4]],
+    f0: &[f64; 4],
+    f1: &[f64; 4],
+    f2: &[f64; 4],
+    weights: &[f64],
+    probs: &mut [f64],
+    g: &mut [f64],
+    h: &mut [f64],
+) -> bool {
+    use std::arch::x86_64::*;
+    let n = coeff.len();
+    let end = n & !3;
+    // SAFETY: `end <= n` and all slices have length `n`.
+    unsafe {
+        let zero = _mm256_setzero_pd();
+        let a0 = _mm256_set1_pd(f0[0]);
+        let a1 = _mm256_set1_pd(f0[1]);
+        let a2 = _mm256_set1_pd(f0[2]);
+        let a3 = _mm256_set1_pd(f0[3]);
+        let b0 = _mm256_set1_pd(f1[0]);
+        let b1 = _mm256_set1_pd(f1[1]);
+        let b2 = _mm256_set1_pd(f1[2]);
+        let b3 = _mm256_set1_pd(f1[3]);
+        let d0 = _mm256_set1_pd(f2[0]);
+        let d1 = _mm256_set1_pd(f2[1]);
+        let d2 = _mm256_set1_pd(f2[2]);
+        let d3 = _mm256_set1_pd(f2[3]);
+        let mut j = 0usize;
+        while j < end {
+            // Load 4 patterns (rows) and transpose 4x4 in-register into 4 state vectors.
+            let r0 = _mm256_loadu_pd(coeff.get_unchecked(j).as_ptr());
+            let r1 = _mm256_loadu_pd(coeff.get_unchecked(j + 1).as_ptr());
+            let r2 = _mm256_loadu_pd(coeff.get_unchecked(j + 2).as_ptr());
+            let r3 = _mm256_loadu_pd(coeff.get_unchecked(j + 3).as_ptr());
+            let t0 = _mm256_unpacklo_pd(r0, r1);
+            let t1 = _mm256_unpackhi_pd(r0, r1);
+            let t2 = _mm256_unpacklo_pd(r2, r3);
+            let t3 = _mm256_unpackhi_pd(r2, r3);
+            let s0 = _mm256_permute2f128_pd::<0x20>(t0, t2);
+            let s1 = _mm256_permute2f128_pd::<0x20>(t1, t3);
+            let s2 = _mm256_permute2f128_pd::<0x31>(t0, t2);
+            let s3 = _mm256_permute2f128_pd::<0x31>(t1, t3);
+
+            let vp = _mm256_fmadd_pd(
+                s3,
+                a3,
+                _mm256_fmadd_pd(s2, a2, _mm256_fmadd_pd(s1, a1, _mm256_mul_pd(s0, a0))),
+            );
+            // Check all 4 lanes > 0 and finite (ordered GT against 0 filters NaN and <= 0; check < +inf).
+            let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(vp, zero);
+            let fin = _mm256_cmp_pd::<_CMP_LT_OQ>(vp, _mm256_set1_pd(f64::INFINITY));
+            if _mm256_movemask_pd(_mm256_and_pd(pos, fin)) != 0xF {
+                return false;
+            }
+            let vg = _mm256_fmadd_pd(
+                s3,
+                b3,
+                _mm256_fmadd_pd(s2, b2, _mm256_fmadd_pd(s1, b1, _mm256_mul_pd(s0, b0))),
+            );
+            let vh = _mm256_fmadd_pd(
+                s3,
+                d3,
+                _mm256_fmadd_pd(s2, d2, _mm256_fmadd_pd(s1, d1, _mm256_mul_pd(s0, d0))),
+            );
+            let vw = _mm256_loadu_pd(weights.as_ptr().add(j));
+            let pp = probs.as_mut_ptr().add(j);
+            _mm256_storeu_pd(pp, _mm256_fmadd_pd(vp, vw, _mm256_loadu_pd(pp)));
+            let gp = g.as_mut_ptr().add(j);
+            _mm256_storeu_pd(gp, _mm256_fmadd_pd(vg, vw, _mm256_loadu_pd(gp)));
+            let hp = h.as_mut_ptr().add(j);
+            _mm256_storeu_pd(hp, _mm256_fmadd_pd(vh, vw, _mm256_loadu_pd(hp)));
+            j += 4;
+        }
+    }
+    dna_edge_derivs_portable(
+        &coeff[end..],
+        f0,
+        f1,
+        f2,
+        &weights[end..],
+        &mut probs[end..],
+        &mut g[end..],
+        &mut h[end..],
+    )
+}
+
+/// Fused 4-state DNA edge likelihood evaluation (4 patterns per AVX2 iteration).
+pub fn dna_edge_eval(coeff: &[[f64; 4]], f0: &[f64; 4], weights: &[f64], probs: &mut [f64]) {
+    let n = coeff.len();
+    debug_assert_eq!(weights.len(), n);
+    debug_assert_eq!(probs.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if enabled() {
+        // SAFETY: AVX2+FMA feature check above covers the entire target-feature function.
+        unsafe {
+            dna_edge_eval_avx2(coeff, f0, weights, probs);
+        }
+        return;
+    }
+    dna_edge_eval_portable(coeff, f0, weights, probs);
+}
+
+fn dna_edge_eval_portable(coeff: &[[f64; 4]], f0: &[f64; 4], weights: &[f64], probs: &mut [f64]) {
+    for j in 0..coeff.len() {
+        let c = coeff[j];
+        let vp = (c[0] * f0[0] + c[1] * f0[1] + c[2] * f0[2] + c[3] * f0[3]).max(0.0);
+        probs[j] += weights[j] * vp;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dna_edge_eval_avx2(
+    coeff: &[[f64; 4]],
+    f0: &[f64; 4],
+    weights: &[f64],
+    probs: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let n = coeff.len();
+    let end = n & !3;
+    // SAFETY: `end <= n` and all slices have length `n`.
+    unsafe {
+        let zero = _mm256_setzero_pd();
+        let a0 = _mm256_set1_pd(f0[0]);
+        let a1 = _mm256_set1_pd(f0[1]);
+        let a2 = _mm256_set1_pd(f0[2]);
+        let a3 = _mm256_set1_pd(f0[3]);
+        let mut j = 0usize;
+        while j < end {
+            let r0 = _mm256_loadu_pd(coeff.get_unchecked(j).as_ptr());
+            let r1 = _mm256_loadu_pd(coeff.get_unchecked(j + 1).as_ptr());
+            let r2 = _mm256_loadu_pd(coeff.get_unchecked(j + 2).as_ptr());
+            let r3 = _mm256_loadu_pd(coeff.get_unchecked(j + 3).as_ptr());
+            let t0 = _mm256_unpacklo_pd(r0, r1);
+            let t1 = _mm256_unpackhi_pd(r0, r1);
+            let t2 = _mm256_unpacklo_pd(r2, r3);
+            let t3 = _mm256_unpackhi_pd(r2, r3);
+            let s0 = _mm256_permute2f128_pd::<0x20>(t0, t2);
+            let s1 = _mm256_permute2f128_pd::<0x20>(t1, t3);
+            let s2 = _mm256_permute2f128_pd::<0x31>(t0, t2);
+            let s3 = _mm256_permute2f128_pd::<0x31>(t1, t3);
+            let vp = _mm256_max_pd(
+                zero,
+                _mm256_fmadd_pd(
+                    s3,
+                    a3,
+                    _mm256_fmadd_pd(s2, a2, _mm256_fmadd_pd(s1, a1, _mm256_mul_pd(s0, a0))),
+                ),
+            );
+            let vw = _mm256_loadu_pd(weights.as_ptr().add(j));
+            let pp = probs.as_mut_ptr().add(j);
+            _mm256_storeu_pd(pp, _mm256_fmadd_pd(vp, vw, _mm256_loadu_pd(pp)));
+            j += 4;
+        }
+    }
+    dna_edge_eval_portable(&coeff[end..], f0, &weights[end..], &mut probs[end..]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    #[test]
+    fn dna_simd_kernels_match_portable() {
+        let mut rng = StdRng::seed_from_u64(4242);
+        let mut lut1 = [[0.0; 4]; 16];
+        let mut lut2 = [[0.0; 4]; 16];
+        for i in 0..16 {
+            for k in 0..4 {
+                lut1[i][k] = rng.gen_range(0.01..1.0);
+                lut2[i][k] = rng.gen_range(0.01..1.0);
+            }
+        }
+        let mut m1 = [0.0; 16];
+        let mut m2 = [0.0; 16];
+        for i in 0..16 {
+            m1[i] = rng.gen_range(0.01..0.5);
+            m2[i] = rng.gen_range(0.01..0.5);
+        }
+        let n = 37;
+        let r1: Vec<u8> = (0..n).map(|_| rng.gen_range(1..16)).collect();
+        let r2: Vec<u8> = (0..n).map(|_| rng.gen_range(1..16)).collect();
+        let mut o_fast = vec![[0.0; 4]; n];
+        let mut s_fast = vec![0.0; n];
+        let mut o_port = vec![[0.0; 4]; n];
+        let mut s_port = vec![0.0; n];
+        dna_combine_leaf_leaf(&lut1, &lut2, &r1, &r2, &mut o_fast, &mut s_fast);
+        dna_combine_leaf_leaf_portable(&lut1, &lut2, &r1, &r2, &mut o_port, &mut s_port);
+        for j in 0..n {
+            assert!((s_fast[j] - s_port[j]).abs() < 1e-12);
+            for k in 0..4 {
+                assert!((o_fast[j][k] - o_port[j][k]).abs() < 1e-12);
+            }
+        }
+        // Test underflow threshold path too.
+        o_fast[3] = [1e-65, 2e-65, 1e-65, 0.5e-65];
+        o_port[3] = o_fast[3];
+        let mut n_fast = vec![[0.0; 4]; n];
+        let mut ns_fast = vec![0.0; n];
+        let mut n_port = vec![[0.0; 4]; n];
+        let mut ns_port = vec![0.0; n];
+        dna_combine_leaf_node(&lut1, &m1, &r1, &o_fast, &s_fast, &mut n_fast, &mut ns_fast);
+        dna_combine_leaf_node_portable(
+            &lut1,
+            &m1,
+            &r1,
+            &o_port,
+            &s_port,
+            &mut n_port,
+            &mut ns_port,
+        );
+        assert!(ns_fast[3] < -100.0);
+        for j in 0..n {
+            assert!((ns_fast[j] - ns_port[j]).abs() < 1e-12);
+            for k in 0..4 {
+                assert!((n_fast[j][k] - n_port[j][k]).abs() < 1e-12);
+            }
+        }
+        let mut nn_fast = vec![[0.0; 4]; n];
+        let mut nns_fast = vec![0.0; n];
+        let mut nn_port = vec![[0.0; 4]; n];
+        let mut nns_port = vec![0.0; n];
+        dna_combine_node_node(
+            &m1,
+            &m2,
+            &o_fast,
+            &s_fast,
+            &n_fast,
+            &ns_fast,
+            &mut nn_fast,
+            &mut nns_fast,
+        );
+        dna_combine_node_node_portable(
+            &m1,
+            &m2,
+            &o_port,
+            &s_port,
+            &n_port,
+            &ns_port,
+            &mut nn_port,
+            &mut nns_port,
+        );
+        for j in 0..n {
+            assert!((nns_fast[j] - nns_port[j]).abs() < 1e-12);
+            for k in 0..4 {
+                assert!((nn_fast[j][k] - nn_port[j][k]).abs() < 1e-12);
+            }
+        }
+        // Test edge derivs and eval.
+        let coeff: Vec<[f64; 4]> = (0..n)
+            .map(|_| {
+                [
+                    rng.gen_range(0.1..1.0),
+                    rng.gen_range(-0.1..0.2),
+                    rng.gen_range(-0.1..0.2),
+                    rng.gen_range(-0.1..0.2),
+                ]
+            })
+            .collect();
+        let f0 = [1.0, 0.8, 0.6, 0.4];
+        let f1 = [0.0, -0.5, -1.0, -1.5];
+        let f2 = [0.0, 0.25, 1.0, 2.25];
+        let w: Vec<f64> = (0..n).map(|_| rng.gen_range(0.5..2.0)).collect();
+        let (mut pf, mut gf, mut hf) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut pp, mut gp, mut hp) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        assert!(dna_edge_derivs(
+            &coeff, &f0, &f1, &f2, &w, &mut pf, &mut gf, &mut hf
+        ));
+        assert!(dna_edge_derivs_portable(
+            &coeff, &f0, &f1, &f2, &w, &mut pp, &mut gp, &mut hp
+        ));
+        for j in 0..n {
+            assert!((pf[j] - pp[j]).abs() < 1e-12);
+            assert!((gf[j] - gp[j]).abs() < 1e-12);
+            assert!((hf[j] - hp[j]).abs() < 1e-12);
+        }
+        let (mut ef, mut ep) = (vec![0.0; n], vec![0.0; n]);
+        dna_edge_eval(&coeff, &f0, &w, &mut ef);
+        dna_edge_eval_portable(&coeff, &f0, &w, &mut ep);
+        for j in 0..n {
+            assert!((ef[j] - ep[j]).abs() < 1e-12);
+        }
+    }
 
     #[test]
     fn mat_mul_20_matches_naive_and_portable() {

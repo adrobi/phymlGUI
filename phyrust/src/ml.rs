@@ -5,9 +5,17 @@ use std::sync::Arc;
 type Matrix = Matrix4<f64>;
 type Vector = Vector4<f64>;
 
+type ScoreBuf = (Vec<[f64; 4]>, Vec<f64>);
+
 thread_local! {
     static DNA_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>, Vec<f64>)> =
         const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    // Reusable per-depth partial buffers for zero-allocation `score_flat` (avoids
+    // glibc mmap/munmap TLB shootdowns on large alignments like 127k-site yeast).
+    static SCORE_STACK: std::cell::RefCell<Vec<ScoreBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static EDGE_TMP: std::cell::RefCell<Vec<[f64; 4]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) struct FlatDna {
@@ -340,7 +348,7 @@ impl Model {
 // probabilities have been mixed. Aggregate log scales would bias +G.
 #[derive(Clone)]
 struct Profile {
-    values: Vec<Vector>,
+    values: Vec<[f64; 4]>,
     scale: Vec<f64>,
 }
 type Cache = Vec<Option<Arc<Profile>>>;
@@ -378,37 +386,61 @@ impl DnaAdj {
 }
 
 #[inline]
-fn leaf_vec(mask: u32) -> Vector {
-    Vector::new(
+fn leaf_vec_raw(mask: u32) -> [f64; 4] {
+    [
         f64::from(mask & 1 != 0),
         f64::from(mask & 2 != 0),
         f64::from(mask & 4 != 0),
         f64::from(mask & 8 != 0),
-    )
+    ]
 }
 
 #[inline]
-fn leaf_lut(mat: &Matrix) -> [Vector; 16] {
-    let c0 = mat.column(0).into_owned();
-    let c1 = mat.column(1).into_owned();
-    let c2 = mat.column(2).into_owned();
-    let c3 = mat.column(3).into_owned();
+fn dot4(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+#[inline]
+fn leaf_lut_raw(mat: &Matrix) -> [[f64; 4]; 16] {
+    let s = mat.as_slice();
+    let c0 = [s[0], s[1], s[2], s[3]];
+    let c1 = [s[4], s[5], s[6], s[7]];
+    let c2 = [s[8], s[9], s[10], s[11]];
+    let c3 = [s[12], s[13], s[14], s[15]];
     std::array::from_fn(|mask| {
-        let mut v = Vector::zeros();
+        let mut v = [0.0; 4];
         if mask & 1 != 0 {
-            v += c0;
+            for i in 0..4 {
+                v[i] += c0[i];
+            }
         }
         if mask & 2 != 0 {
-            v += c1;
+            for i in 0..4 {
+                v[i] += c1[i];
+            }
         }
         if mask & 4 != 0 {
-            v += c2;
+            for i in 0..4 {
+                v[i] += c2[i];
+            }
         }
         if mask & 8 != 0 {
-            v += c3;
+            for i in 0..4 {
+                v[i] += c3[i];
+            }
         }
         v
     })
+}
+
+#[inline]
+fn mat_as_array(mat: &Matrix) -> &[f64; 16] {
+    mat.as_slice().try_into().unwrap()
+}
+
+#[inline]
+fn vec_as_array(v: &Vector) -> [f64; 4] {
+    [v[0], v[1], v[2], v[3]]
 }
 
 fn dfs_edge_order(adj: &DnaAdj, n: usize, n_edges: usize) -> Vec<usize> {
@@ -437,7 +469,7 @@ enum ClassEdgeTerms {
     },
     Var {
         rate: f64,
-        coeff: Vec<Vector>,
+        coeff: Vec<[f64; 4]>,
         scales: Vec<f64>,
     },
 }
@@ -496,14 +528,6 @@ fn accumulate(term: &EdgeTerms, mat: &Matrix, probs: &mut [f64], accelerated: bo
     }
 }
 
-fn log_mix(logs: &[f64]) -> f64 {
-    let peak = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !peak.is_finite() {
-        return peak;
-    }
-    peak + logs.iter().map(|x| (x - peak).exp()).sum::<f64>().ln()
-}
-
 impl Tree {
     fn matrices(&self, m: &Model) -> Vec<Class> {
         m.classes()
@@ -542,7 +566,7 @@ impl Tree {
             let values = flat
                 .row(u)
                 .iter()
-                .map(|&mask| leaf_vec(u32::from(mask)))
+                .map(|&mask| leaf_vec_raw(u32::from(mask)))
                 .collect();
             return Arc::new(Profile {
                 values,
@@ -559,24 +583,19 @@ impl Tree {
         }
         let result = if count == 2 {
             let [(v1, e1, s1), (v2, e2, s2)] = [kids[0], kids[1]];
-            let mut values = Vec::with_capacity(n_sites);
-            let mut scale = Vec::with_capacity(n_sites);
+            let mut values = vec![[0.0; 4]; n_sites];
+            let mut scale = vec![0.0; n_sites];
             if v1 < self.n && v2 < self.n {
-                let lut1 = leaf_lut(&p[e1]);
-                let lut2 = leaf_lut(&p[e2]);
-                let r1 = flat.row(v1);
-                let r2 = flat.row(v2);
-                for (&m1, &m2) in r1.iter().zip(r2) {
-                    let mut x = lut1[m1 as usize].component_mul(&lut2[m2 as usize]);
-                    let norm = x.max();
-                    if norm > 0. {
-                        scale.push(norm.ln());
-                        x /= norm;
-                    } else {
-                        scale.push(0.);
-                    }
-                    values.push(x);
-                }
+                let lut1 = leaf_lut_raw(&p[e1]);
+                let lut2 = leaf_lut_raw(&p[e2]);
+                crate::simd::dna_combine_leaf_leaf(
+                    &lut1,
+                    &lut2,
+                    flat.row(v1),
+                    flat.row(v2),
+                    &mut values,
+                    &mut scale,
+                );
             } else if v1 < self.n || v2 < self.n {
                 let (vl, el, vi, ei, si) = if v1 < self.n {
                     (v1, e1, v2, e2, s2)
@@ -584,62 +603,68 @@ impl Tree {
                     (v2, e2, v1, e1, s1)
                 };
                 let child = self.profile_adj(vi, u, Some(si), adj, flat, p, cache);
-                let lut = leaf_lut(&p[el]);
-                let mat = &p[ei];
-                let rl = flat.row(vl);
-                for (&ml, (y, &sc)) in rl.iter().zip(child.values.iter().zip(&child.scale)) {
-                    let mut x = lut[ml as usize].component_mul(&(mat * y));
-                    let norm = x.max();
-                    if norm > 0. {
-                        scale.push(sc + norm.ln());
-                        x /= norm;
-                    } else {
-                        scale.push(sc);
-                    }
-                    values.push(x);
-                }
+                let lut = leaf_lut_raw(&p[el]);
+                crate::simd::dna_combine_leaf_node(
+                    &lut,
+                    mat_as_array(&p[ei]),
+                    flat.row(vl),
+                    &child.values,
+                    &child.scale,
+                    &mut values,
+                    &mut scale,
+                );
             } else {
                 let c1 = self.profile_adj(v1, u, Some(s1), adj, flat, p, cache);
                 let c2 = self.profile_adj(v2, u, Some(s2), adj, flat, p, cache);
-                let m1 = &p[e1];
-                let m2 = &p[e2];
-                for j in 0..n_sites {
-                    let mut x = (m1 * c1.values[j]).component_mul(&(m2 * c2.values[j]));
-                    let mut sc = c1.scale[j] + c2.scale[j];
-                    let norm = x.max();
-                    if norm > 0. {
-                        sc += norm.ln();
-                        x /= norm;
-                    }
-                    values.push(x);
-                    scale.push(sc);
-                }
+                crate::simd::dna_combine_node_node(
+                    mat_as_array(&p[e1]),
+                    mat_as_array(&p[e2]),
+                    &c1.values,
+                    &c1.scale,
+                    &c2.values,
+                    &c2.scale,
+                    &mut values,
+                    &mut scale,
+                );
             }
             Arc::new(Profile { values, scale })
         } else {
-            let mut values = vec![Vector::repeat(1.); n_sites];
-            let mut scale = vec![0.; n_sites];
+            let mut values = vec![[1.0; 4]; n_sites];
+            let mut scale = vec![0.0; n_sites];
+            let mut tmp = Vec::new();
             for &(v, e, s) in &kids[..count] {
                 if v < self.n {
-                    let lut = leaf_lut(&p[e]);
+                    let lut = leaf_lut_raw(&p[e]);
                     let rv = flat.row(v);
                     for (x, &mv) in values.iter_mut().zip(rv) {
-                        x.component_mul_assign(&lut[mv as usize]);
+                        let l = lut[mv as usize];
+                        for i in 0..4 {
+                            x[i] *= l[i];
+                        }
                     }
                 } else {
                     let child = self.profile_adj(v, u, Some(s), adj, flat, p, cache);
-                    let mat = &p[e];
-                    for (j, (x, y)) in values.iter_mut().zip(&child.values).enumerate() {
-                        x.component_mul_assign(&(mat * y));
+                    tmp.resize(n_sites, [0.0; 4]);
+                    crate::simd::dna_mat_mul_4(mat_as_array(&p[e]), &child.values, &mut tmp);
+                    for j in 0..n_sites {
+                        let t = tmp[j];
+                        for i in 0..4 {
+                            values[j][i] *= t[i];
+                        }
                         scale[j] += child.scale[j];
                     }
                 }
             }
             for (x, s) in values.iter_mut().zip(&mut scale) {
-                let norm = x.max();
-                if norm > 0. {
-                    *s += norm.ln();
-                    *x /= norm;
+                let mut mx = x[0].max(x[1]).max(x[2].max(x[3]));
+                if mx > 0.0 && mx < crate::simd::SCALE_THRESHOLD {
+                    while mx < crate::simd::SCALE_THRESHOLD {
+                        for v in x.iter_mut() {
+                            *v *= crate::simd::SCALE_UP;
+                        }
+                        mx *= crate::simd::SCALE_UP;
+                        *s -= crate::simd::LOG_SCALE_UP;
+                    }
                 }
             }
             Arc::new(Profile { values, scale })
@@ -673,30 +698,231 @@ impl Tree {
         let flat = FlatDna::from_patterns(d);
         self.score_flat(&flat, m, root)
     }
+    /// Zero-allocation recursive postorder evaluation writing node `(u -> parent)` into `stack[slot]`.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_score_node(
+        &self,
+        u: usize,
+        parent: usize,
+        slot: usize,
+        adj: &DnaAdj,
+        flat: &FlatDna,
+        p: &[Matrix],
+        stack: &mut Vec<ScoreBuf>,
+    ) {
+        let n_sites = flat.n_sites;
+        if stack.len() <= slot {
+            stack.resize_with(slot + 1, || (Vec::new(), Vec::new()));
+        }
+        if u < self.n {
+            let (vals, sc) = &mut stack[slot];
+            vals.resize(n_sites, [0.0; 4]);
+            sc.resize(n_sites, 0.0);
+            for (dst, &mask) in vals.iter_mut().zip(flat.row(u)) {
+                *dst = leaf_vec_raw(u32::from(mask));
+            }
+            sc.fill(0.0);
+            return;
+        }
+        let mut kids = [(0usize, 0usize); 3];
+        let mut count = 0usize;
+        for &(v, e, _) in adj.neighbors(u) {
+            if v != parent {
+                kids[count] = (v, e);
+                count += 1;
+            }
+        }
+        if count == 2 {
+            let [(v1, e1), (v2, e2)] = [kids[0], kids[1]];
+            if v1 < self.n && v2 < self.n {
+                let (vals, sc) = &mut stack[slot];
+                vals.resize(n_sites, [0.0; 4]);
+                sc.resize(n_sites, 0.0);
+                let lut1 = leaf_lut_raw(&p[e1]);
+                let lut2 = leaf_lut_raw(&p[e2]);
+                crate::simd::dna_combine_leaf_leaf(
+                    &lut1,
+                    &lut2,
+                    flat.row(v1),
+                    flat.row(v2),
+                    vals,
+                    sc,
+                );
+            } else if v1 < self.n || v2 < self.n {
+                let (vl, el, vi, ei) = if v1 < self.n {
+                    (v1, e1, v2, e2)
+                } else {
+                    (v2, e2, v1, e1)
+                };
+                self.fill_score_node(vi, u, slot + 1, adj, flat, p, stack);
+                let (left_part, right_part) = stack.split_at_mut(slot + 1);
+                let (vals, sc) = &mut left_part[slot];
+                let (c_vals, c_sc) = &right_part[0];
+                vals.resize(n_sites, [0.0; 4]);
+                sc.resize(n_sites, 0.0);
+                let lut = leaf_lut_raw(&p[el]);
+                crate::simd::dna_combine_leaf_node(
+                    &lut,
+                    mat_as_array(&p[ei]),
+                    flat.row(vl),
+                    c_vals,
+                    c_sc,
+                    vals,
+                    sc,
+                );
+            } else {
+                self.fill_score_node(v1, u, slot + 1, adj, flat, p, stack);
+                self.fill_score_node(v2, u, slot + 2, adj, flat, p, stack);
+                let (left_part, right_part) = stack.split_at_mut(slot + 1);
+                let (vals, sc) = &mut left_part[slot];
+                let (c1_vals, c1_sc) = &right_part[0];
+                let (c2_vals, c2_sc) = &right_part[1];
+                vals.resize(n_sites, [0.0; 4]);
+                sc.resize(n_sites, 0.0);
+                crate::simd::dna_combine_node_node(
+                    mat_as_array(&p[e1]),
+                    mat_as_array(&p[e2]),
+                    c1_vals,
+                    c1_sc,
+                    c2_vals,
+                    c2_sc,
+                    vals,
+                    sc,
+                );
+            }
+            return;
+        }
+        // Root node (3 children): combine first two children into `slot`, then multiply third.
+        if stack.len() <= slot + 2 {
+            stack.resize_with(slot + 3, || (Vec::new(), Vec::new()));
+        }
+        let mut started = false;
+        for &(v, e) in &kids[..count] {
+            if !started {
+                if v < self.n {
+                    let (vals, sc) = &mut stack[slot];
+                    vals.resize(n_sites, [0.0; 4]);
+                    sc.resize(n_sites, 0.0);
+                    let lut = leaf_lut_raw(&p[e]);
+                    for (dst, &mv) in vals.iter_mut().zip(flat.row(v)) {
+                        *dst = lut[mv as usize];
+                    }
+                    sc.fill(0.0);
+                } else {
+                    self.fill_score_node(v, u, slot + 1, adj, flat, p, stack);
+                    let (left_part, right_part) = stack.split_at_mut(slot + 1);
+                    let (vals, sc) = &mut left_part[slot];
+                    let (c_vals, c_sc) = &right_part[0];
+                    vals.resize(n_sites, [0.0; 4]);
+                    sc.resize(n_sites, 0.0);
+                    crate::simd::dna_mat_mul_4(mat_as_array(&p[e]), c_vals, vals);
+                    sc.copy_from_slice(c_sc);
+                }
+                started = true;
+            } else if v < self.n {
+                let (vals, _sc) = &mut stack[slot];
+                let lut = leaf_lut_raw(&p[e]);
+                for (dst, &mv) in vals.iter_mut().zip(flat.row(v)) {
+                    let l = lut[mv as usize];
+                    for i in 0..4 {
+                        dst[i] *= l[i];
+                    }
+                }
+            } else {
+                self.fill_score_node(v, u, slot + 1, adj, flat, p, stack);
+                if stack.len() <= slot + 2 {
+                    stack.resize_with(slot + 3, || (Vec::new(), Vec::new()));
+                }
+                let (left_part, right_part) = stack.split_at_mut(slot + 1);
+                let (vals, sc) = &mut left_part[slot];
+                let (c_part, tmp_part) = right_part.split_at_mut(1);
+                let (c_vals, c_sc) = &c_part[0];
+                let (tmp, _) = &mut tmp_part[0];
+                tmp.resize(n_sites, [0.0; 4]);
+                crate::simd::dna_mat_mul_4(mat_as_array(&p[e]), c_vals, tmp);
+                for j in 0..n_sites {
+                    let t = tmp[j];
+                    for i in 0..4 {
+                        vals[j][i] *= t[i];
+                    }
+                    sc[j] += c_sc[j];
+                }
+            }
+        }
+        let (vals, sc) = &mut stack[slot];
+        for (x, s) in vals.iter_mut().zip(sc.iter_mut()) {
+            let mut mx = x[0].max(x[1]).max(x[2].max(x[3]));
+            if mx > 0.0 && mx < crate::simd::SCALE_THRESHOLD {
+                while mx < crate::simd::SCALE_THRESHOLD {
+                    for val in x.iter_mut() {
+                        *val *= crate::simd::SCALE_UP;
+                    }
+                    mx *= crate::simd::SCALE_UP;
+                    *s -= crate::simd::LOG_SCALE_UP;
+                }
+            }
+        }
+    }
+
     fn score_flat(&self, flat: &FlatDna, m: &Model, root: usize) -> f64 {
         let adj = DnaAdj::build(self);
         let classes = self.matrices(m);
-        let compute = |c: &Class| {
-            let x = self.profile_adj(root, usize::MAX, None, &adj, flat, &c.matrices, &mut None);
-            x.values
-                .iter()
-                .enumerate()
-                .map(|(j, v)| c.log_weight + x.scale[j] + m.pi.dot(v).ln())
-                .collect::<Vec<_>>()
+        let pi = vec_as_array(&m.pi);
+        let compute = |c: &Class| -> (Vec<f64>, Vec<f64>, bool) {
+            SCORE_STACK.with(|cell| {
+                let mut stack = cell.borrow_mut();
+                self.fill_score_node(root, usize::MAX, 0, &adj, flat, &c.matrices, &mut stack);
+                let (vals, sc) = &stack[0];
+                let w = c.log_weight.exp();
+                let mut probs = Vec::with_capacity(flat.n_sites);
+                let mut any_scaled = false;
+                for (v, &s) in vals.iter().zip(sc.iter()) {
+                    probs.push(w * dot4(&pi, v));
+                    if s != 0.0 {
+                        any_scaled = true;
+                    }
+                }
+                let scales = if any_scaled { sc.clone() } else { Vec::new() };
+                (probs, scales, any_scaled)
+            })
         };
-        let per_class: Vec<Vec<f64>> =
+        let per_class: Vec<(Vec<f64>, Vec<f64>, bool)> =
             if classes.len() > 1 && flat.n_sites >= 128 && rayon::current_num_threads() > 1 {
                 classes.par_iter().map(compute).collect()
             } else {
                 classes.iter().map(compute).collect()
             };
+        let all_unscaled = per_class.iter().all(|c| !c.2);
         let mut total = 0.;
-        for (j, &w) in flat.weights.iter().enumerate() {
-            let mut row = [f64::NEG_INFINITY; 5];
-            for (k, vals) in per_class.iter().enumerate() {
-                row[k] = vals[j];
+        if all_unscaled {
+            for (j, &w) in flat.weights.iter().enumerate() {
+                let mut sum = 0.0;
+                for c in &per_class {
+                    sum += c.0[j];
+                }
+                total += w * sum.ln();
             }
-            total += w * log_mix(&row);
+        } else {
+            for (j, &w) in flat.weights.iter().enumerate() {
+                let mut mx = f64::NEG_INFINITY;
+                for c in &per_class {
+                    if c.0[j] > 0.0 {
+                        let s = if c.2 { c.1[j] } else { 0.0 };
+                        mx = mx.max(s);
+                    }
+                }
+                if !mx.is_finite() {
+                    return f64::NEG_INFINITY;
+                }
+                let mut sum = 0.0;
+                for c in &per_class {
+                    if c.0[j] > 0.0 {
+                        let s = if c.2 { c.1[j] } else { 0.0 };
+                        sum += c.0[j] * (s - mx).exp();
+                    }
+                }
+                total += w * (mx + sum.ln());
+            }
         }
         total
     }
@@ -716,9 +942,18 @@ impl Tree {
         let accelerated = p[0].accelerated && !cfg!(feature = "reference");
         let mut max_scale = vec![f64::NEG_INFINITY; n_sites];
         if accelerated {
-            let rev_lut = leaf_lut(&m.right_ev);
-            let pi_lut: [Vector; 16] =
-                std::array::from_fn(|mask| m.pi.component_mul(&leaf_vec(mask as u32)));
+            let rev_lut = leaf_lut_raw(&m.right_ev);
+            let rev_arr = mat_as_array(&m.right_ev);
+            let pi_arr = vec_as_array(&m.pi);
+            let pi_lut: [[f64; 4]; 16] = std::array::from_fn(|mask| {
+                let lv = leaf_vec_raw(mask as u32);
+                [
+                    pi_arr[0] * lv[0],
+                    pi_arr[1] * lv[1],
+                    pi_arr[2] * lv[2],
+                    pi_arr[3] * lv[3],
+                ]
+            });
             let build_class = |c: &mut Class| -> ClassEdgeTerms {
                 if c.rate == 0. {
                     let mut probs = vec![0.; n_sites];
@@ -735,7 +970,7 @@ impl Tree {
                         );
                         let ra = flat.row(a);
                         for j in 0..n_sites {
-                            let prob = pi_lut[ra[j] as usize].dot(&right.values[j]);
+                            let prob = dot4(&pi_lut[ra[j] as usize], &right.values[j]);
                             if prob > 0. {
                                 probs[j] = prob;
                                 scales[j] = right.scale[j] + c.log_weight;
@@ -753,7 +988,7 @@ impl Tree {
                         );
                         let rb = flat.row(b);
                         for j in 0..n_sites {
-                            let prob = pi_lut[rb[j] as usize].dot(&left.values[j]);
+                            let prob = dot4(&pi_lut[rb[j] as usize], &left.values[j]);
                             if prob > 0. {
                                 probs[j] = prob;
                                 scales[j] = left.scale[j] + c.log_weight;
@@ -763,7 +998,8 @@ impl Tree {
                         let ra = flat.row(a);
                         let rb = flat.row(b);
                         for j in 0..n_sites {
-                            let prob = pi_lut[ra[j] as usize].dot(&leaf_vec(u32::from(rb[j])));
+                            let prob =
+                                dot4(&pi_lut[ra[j] as usize], &leaf_vec_raw(u32::from(rb[j])));
                             if prob > 0. {
                                 probs[j] = prob;
                                 scales[j] = c.log_weight;
@@ -789,7 +1025,12 @@ impl Tree {
                             &mut c.cache,
                         );
                         for j in 0..n_sites {
-                            let prob = left.values[j].component_mul(&m.pi).dot(&right.values[j]);
+                            let l = left.values[j];
+                            let r = right.values[j];
+                            let prob = pi_arr[0] * l[0] * r[0]
+                                + pi_arr[1] * l[1] * r[1]
+                                + pi_arr[2] * l[2] * r[2]
+                                + pi_arr[3] * l[3] * r[3];
                             if prob > 0. {
                                 probs[j] = prob;
                                 scales[j] = left.scale[j] + right.scale[j] + c.log_weight;
@@ -798,7 +1039,7 @@ impl Tree {
                     }
                     ClassEdgeTerms::Inv { probs, scales }
                 } else {
-                    let mut coeff = Vec::with_capacity(n_sites);
+                    let mut coeff = vec![[0.0; 4]; n_sites];
                     let mut scales = Vec::with_capacity(n_sites);
                     if a < self.n && b >= self.n {
                         let right = self.profile_adj(
@@ -810,13 +1051,14 @@ impl Tree {
                             &c.matrices,
                             &mut c.cache,
                         );
+                        crate::simd::dna_mat_mul_4(rev_arr, &right.values, &mut coeff);
                         let ra = flat.row(a);
                         for j in 0..n_sites {
                             scales.push(right.scale[j] + c.log_weight);
-                            coeff.push(
-                                rev_lut[ra[j] as usize]
-                                    .component_mul(&(m.right_ev * right.values[j])),
-                            );
+                            let la = rev_lut[ra[j] as usize];
+                            for k in 0..4 {
+                                coeff[j][k] *= la[k];
+                            }
                         }
                     } else if b < self.n && a >= self.n {
                         let left = self.profile_adj(
@@ -828,22 +1070,23 @@ impl Tree {
                             &c.matrices,
                             &mut c.cache,
                         );
+                        crate::simd::dna_mat_mul_4(rev_arr, &left.values, &mut coeff);
                         let rb = flat.row(b);
                         for j in 0..n_sites {
                             scales.push(left.scale[j] + c.log_weight);
-                            coeff.push(
-                                (m.right_ev * left.values[j])
-                                    .component_mul(&rev_lut[rb[j] as usize]),
-                            );
+                            let lb = rev_lut[rb[j] as usize];
+                            for k in 0..4 {
+                                coeff[j][k] *= lb[k];
+                            }
                         }
                     } else if a < self.n && b < self.n {
                         let ra = flat.row(a);
                         let rb = flat.row(b);
                         for j in 0..n_sites {
                             scales.push(c.log_weight);
-                            coeff.push(
-                                rev_lut[ra[j] as usize].component_mul(&rev_lut[rb[j] as usize]),
-                            );
+                            let la = rev_lut[ra[j] as usize];
+                            let lb = rev_lut[rb[j] as usize];
+                            coeff[j] = [la[0] * lb[0], la[1] * lb[1], la[2] * lb[2], la[3] * lb[3]];
                         }
                     } else {
                         let left = self.profile_adj(
@@ -864,13 +1107,19 @@ impl Tree {
                             &c.matrices,
                             &mut c.cache,
                         );
-                        for j in 0..n_sites {
-                            scales.push(left.scale[j] + right.scale[j] + c.log_weight);
-                            coeff.push(
-                                (m.right_ev * left.values[j])
-                                    .component_mul(&(m.right_ev * right.values[j])),
-                            );
-                        }
+                        EDGE_TMP.with(|cell| {
+                            let mut tmp = cell.borrow_mut();
+                            tmp.resize(n_sites, [0.0; 4]);
+                            crate::simd::dna_mat_mul_4(rev_arr, &left.values, &mut coeff);
+                            crate::simd::dna_mat_mul_4(rev_arr, &right.values, &mut tmp);
+                            for j in 0..n_sites {
+                                scales.push(left.scale[j] + right.scale[j] + c.log_weight);
+                                let t = tmp[j];
+                                for k in 0..4 {
+                                    coeff[j][k] *= t[k];
+                                }
+                            }
+                        });
                     }
                     ClassEdgeTerms::Var {
                         rate: c.rate,
@@ -888,7 +1137,7 @@ impl Tree {
             } else {
                 p.iter_mut().map(build_class).collect()
             };
-            let mut var_classes: Vec<(f64, Vec<Vector>, Vec<f64>)> = Vec::with_capacity(p.len());
+            let mut var_classes: Vec<(f64, Vec<[f64; 4]>, Vec<f64>)> = Vec::with_capacity(p.len());
             let mut inv_probs = vec![0.; n_sites];
             let mut inv_scales = vec![f64::NEG_INFINITY; n_sites];
             for item in built {
@@ -924,6 +1173,7 @@ impl Tree {
                     *s = (*s - mx).exp();
                 }
             }
+            let lam = vec_as_array(&m.lambda);
             let evaluate = |length: f64| {
                 DNA_SCRATCH.with(|cell| {
                     let mut scratch = cell.borrow_mut();
@@ -931,10 +1181,13 @@ impl Tree {
                     probs.clear();
                     probs.extend_from_slice(&inv_probs);
                     for (rate, coeff, weights) in &var_classes {
-                        let exp = m.lambda.map(|l| (l * length * *rate).exp());
-                        for j in 0..n_sites {
-                            probs[j] += weights[j] * coeff[j].dot(&exp).max(0.);
-                        }
+                        let exp = [
+                            (lam[0] * length * *rate).exp(),
+                            (lam[1] * length * *rate).exp(),
+                            (lam[2] * length * *rate).exp(),
+                            (lam[3] * length * *rate).exp(),
+                        ];
+                        crate::simd::dna_edge_eval(coeff, &exp, weights, probs);
                     }
                     probs
                         .iter()
@@ -954,19 +1207,36 @@ impl Tree {
                     h_vec.resize(n_sites, 0.);
                     h_vec[..n_sites].fill(0.);
                     for (rate, coeff, weights) in &var_classes {
-                        let f0 = m.lambda.map(|l| (l * length * *rate).exp());
-                        let f1 = f0.component_mul(&m.lambda) * *rate;
-                        let f2 = f1.component_mul(&m.lambda) * *rate;
-                        for j in 0..n_sites {
-                            let c = &coeff[j];
-                            let vp = c.dot(&f0);
-                            if !(vp > 0. && vp.is_finite()) {
-                                return None;
-                            }
-                            let w = weights[j];
-                            probs[j] += w * vp;
-                            g_vec[j] += w * c.dot(&f1);
-                            h_vec[j] += w * c.dot(&f2);
+                        let lr = length * *rate;
+                        let f0 = [
+                            (lam[0] * lr).exp(),
+                            (lam[1] * lr).exp(),
+                            (lam[2] * lr).exp(),
+                            (lam[3] * lr).exp(),
+                        ];
+                        let f1 = [
+                            f0[0] * lam[0] * *rate,
+                            f0[1] * lam[1] * *rate,
+                            f0[2] * lam[2] * *rate,
+                            f0[3] * lam[3] * *rate,
+                        ];
+                        let f2 = [
+                            f1[0] * lam[0] * *rate,
+                            f1[1] * lam[1] * *rate,
+                            f1[2] * lam[2] * *rate,
+                            f1[3] * lam[3] * *rate,
+                        ];
+                        if !crate::simd::dna_edge_derivs(
+                            coeff,
+                            &f0,
+                            &f1,
+                            &f2,
+                            weights,
+                            &mut probs[..n_sites],
+                            &mut g_vec[..n_sites],
+                            &mut h_vec[..n_sites],
+                        ) {
+                            return None;
                         }
                     }
                     let mut out = [0.; 3];
@@ -1009,13 +1279,22 @@ impl Tree {
                     self.profile_adj(a, b, Some(slot_a), adj, flat, &c.matrices, &mut c.cache);
                 let right =
                     self.profile_adj(b, a, Some(slot_b), adj, flat, &c.matrices, &mut c.cache);
-                let mut left_vals = left_arc.values.clone();
+                let mut left_vals: Vec<Vector> = left_arc
+                    .values
+                    .iter()
+                    .map(|v| Vector::new(v[0], v[1], v[2], v[3]))
+                    .collect();
+                let right_vals: Vec<Vector> = right
+                    .values
+                    .iter()
+                    .map(|v| Vector::new(v[0], v[1], v[2], v[3]))
+                    .collect();
                 let mut left_scale = left_arc.scale.clone();
                 for (j, x) in left_vals.iter_mut().enumerate() {
                     x.component_mul_assign(&m.pi);
                     left_scale[j] += right.scale[j] + c.log_weight;
                     // An impossible invariant pattern must not set the scaling reference.
-                    if c.rate == 0. && x.dot(&right.values[j]) == 0. {
+                    if c.rate == 0. && x.dot(&right_vals[j]) == 0. {
                         left_scale[j] = f64::NEG_INFINITY
                     }
                     max_scale[j] = max_scale[j].max(left_scale[j]);
@@ -1023,7 +1302,7 @@ impl Tree {
                 EdgeTerms {
                     rate: c.rate,
                     left: left_vals,
-                    right: right.values.clone(),
+                    right: right_vals,
                     weights: left_scale,
                 }
             })
@@ -1643,17 +1922,28 @@ fn optimize(
     let mut model = Model::new(name, d);
     let mut score = tree.score_flat(flat, &model, d.n);
     let mut need_model_opt = true;
+    let mut spr_clean = false;
     for pass in 0..12 {
         let previous = score;
         tree.sweep_flat(flat, &model);
         if need_model_opt || pass <= 1 {
             let model_gain = model.optimize_params(&tree, flat, d.n, pass == 0);
             need_model_opt = model_gain > 2e-2;
+            if model_gain > 2.0 {
+                spr_clean = false;
+            }
         }
         score = tree.score_flat(flat, &model, d.n);
         let moved = improve(&mut tree, &mut score, &model, flat, None);
+        if moved {
+            spr_clean = false;
+        }
         let mut spr_moved = false;
-        if spr && (!moved || pass == 11) {
+        // Avoid running redundant full-radius SPR sweeps on an unchanged topology
+        // while initial coarse GTR/+FO rates are still shifting rapidly, or after
+        // SPR has already exhausted the current topology and model.
+        let run_spr = spr && !spr_clean && (!moved || pass == 11) && !(pass == 0 && need_model_opt);
+        if run_spr {
             let mut radius = Radius::default();
             // Limit successful resets as well as unsuccessful expansions.
             for _ in 0..6 {
@@ -1688,14 +1978,18 @@ fn optimize(
                     break;
                 }
             }
+            if !spr_moved {
+                spr_clean = true;
+            }
         }
         if moved || spr_moved {
             need_model_opt = true;
         }
-        if !moved && !spr_moved && score - previous < 1e-5 {
+        if !moved && !spr_moved && (!spr || spr_clean) && !need_model_opt && score - previous < 1e-5
+        {
             break;
         }
-        if score - previous < 1e-6 {
+        if !moved && !spr_moved && (!spr || spr_clean) && score - previous < 1e-6 {
             break;
         }
     }

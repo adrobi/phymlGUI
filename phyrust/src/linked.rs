@@ -401,6 +401,8 @@ struct Kernel {
     lambda: VecD,
     left_ev_20: Option<[f64; 400]>,
     right_ev_20: Option<[f64; 400]>,
+    left_ev_4: Option<[f64; 16]>,
+    right_ev_4: Option<[f64; 16]>,
 }
 impl Kernel {
     fn new(pi: &[f64], rates: &[f64]) -> Self {
@@ -440,13 +442,52 @@ impl Kernel {
         } else {
             (None, None)
         };
+        let (left_ev_4, right_ev_4) = if n == 4 {
+            let mut left = [0.0; 16];
+            let mut right = [0.0; 16];
+            for k in 0..4 {
+                for i in 0..4 {
+                    left[k * 4 + i] = eigenvectors[(i, k)] / root[i];
+                }
+            }
+            for j in 0..4 {
+                let rj = root[j];
+                for k in 0..4 {
+                    right[j * 4 + k] = eigenvectors[(j, k)] * rj;
+                }
+            }
+            (Some(left), Some(right))
+        } else {
+            (None, None)
+        };
         Self {
             root,
             basis: eigenvectors,
             lambda: eigenvalues,
             left_ev_20,
             right_ev_20,
+            left_ev_4,
+            right_ev_4,
         }
+    }
+    fn projection_4(&self, t: f64) -> [f64; 16] {
+        let left = self.left_ev_4.as_ref().unwrap();
+        let right = self.right_ev_4.as_ref().unwrap();
+        let exp_l: [f64; 4] = std::array::from_fn(|k| (self.lambda[k] * t).exp());
+        let mut out = [0.0; 16];
+        for j in 0..4 {
+            let rj = &right[j * 4..j * 4 + 4];
+            let s0 = rj[0] * exp_l[0];
+            let s1 = rj[1] * exp_l[1];
+            let s2 = rj[2] * exp_l[2];
+            let s3 = rj[3] * exp_l[3];
+            for i in 0..4 {
+                out[j * 4 + i] =
+                    (left[i] * s0 + left[4 + i] * s1 + left[8 + i] * s2 + left[12 + i] * s3)
+                        .max(0.0);
+            }
+        }
+        out
     }
     fn projection_20(&self, t: f64) -> [f64; 400] {
         let left = self.left_ev_20.as_ref().unwrap();
@@ -918,6 +959,32 @@ impl Pruning<'_> {
             }
             return out;
         }
+        if self.kernel.left_ev_4.is_some() && !cfg!(feature = "reference") {
+            let p = self.kernel.projection_4(length * self.rate);
+            let mut out = Mat::zeros(4, m);
+            let out_cols = out.as_mut_slice().as_chunks_mut::<4>().0;
+            if let Some(x) = child {
+                let x_cols = x.as_slice().as_chunks::<4>().0;
+                crate::simd::dna_mat_mul_4(&p, x_cols, out_cols);
+            } else {
+                let lut: [[f64; 4]; 16] = std::array::from_fn(|mask| {
+                    let mut v = [0.0; 4];
+                    for k in 0..4 {
+                        if mask & (1 << k) != 0 {
+                            for i in 0..4 {
+                                v[i] += p[k * 4 + i];
+                            }
+                        }
+                    }
+                    v
+                });
+                let tip_row = &self.block.tips[v * m..(v + 1) * m];
+                for (dst, &mask) in out_cols.iter_mut().zip(tip_row) {
+                    *dst = lut[(mask & 15) as usize];
+                }
+            }
+            return out;
+        }
         let p = self.kernel.projection(length * self.rate);
         if let Some(x) = child {
             return p * x;
@@ -968,6 +1035,51 @@ impl Pruning<'_> {
             }
         }
     }
+    fn normalize_lazy(x: &mut Mat<f64>, logs: &mut [f64]) {
+        if x.nrows() == 20 {
+            for (col, s) in x
+                .as_mut_slice()
+                .as_chunks_mut::<20>()
+                .0
+                .iter_mut()
+                .zip(logs)
+            {
+                let mut maxima = [0.0_f64; 4];
+                for chunk in col.as_chunks::<4>().0 {
+                    for i in 0..4 {
+                        maxima[i] = maxima[i].max(chunk[i]);
+                    }
+                }
+                let mut v = maxima[0].max(maxima[1]).max(maxima[2].max(maxima[3]));
+                if v > 0.0 && v < crate::simd::SCALE_THRESHOLD {
+                    while v < crate::simd::SCALE_THRESHOLD {
+                        for val in col.iter_mut() {
+                            *val *= crate::simd::SCALE_UP;
+                        }
+                        v *= crate::simd::SCALE_UP;
+                        *s -= crate::simd::LOG_SCALE_UP;
+                    }
+                }
+            }
+            return;
+        }
+        if x.nrows() == 4 {
+            for (col, s) in x.as_mut_slice().as_chunks_mut::<4>().0.iter_mut().zip(logs) {
+                let mut v = col[0].max(col[1]).max(col[2].max(col[3]));
+                if v > 0.0 && v < crate::simd::SCALE_THRESHOLD {
+                    while v < crate::simd::SCALE_THRESHOLD {
+                        for val in col.iter_mut() {
+                            *val *= crate::simd::SCALE_UP;
+                        }
+                        v *= crate::simd::SCALE_UP;
+                        *s -= crate::simd::LOG_SCALE_UP;
+                    }
+                }
+            }
+            return;
+        }
+        Self::normalize(x, logs);
+    }
     fn plain(&mut self, u: usize, parent: usize) -> Mat<f64> {
         let m = self.block.data.columns.len();
         if u < self.tree.n {
@@ -997,7 +1109,7 @@ impl Pruning<'_> {
                     x.as_mut_slice(),
                 );
             }
-            Self::normalize(&mut x, self.scale);
+            Self::normalize_lazy(&mut x, self.scale);
             return x;
         }
         let mut x = Mat::from_element(self.block.pi.len(), m, 1.);
@@ -1005,7 +1117,11 @@ impl Pruning<'_> {
             let child = (v >= self.tree.n).then(|| self.plain(v, u));
             x.component_mul_assign(&self.project(v, length, child.as_ref()));
         }
-        Self::normalize(&mut x, self.scale);
+        if cfg!(feature = "reference") {
+            Self::normalize(&mut x, self.scale);
+        } else {
+            Self::normalize_lazy(&mut x, self.scale);
+        }
         x
     }
     // A missing value is a checkpoint gap, never a missing dependency:
@@ -1066,7 +1182,7 @@ impl Pruning<'_> {
                     }
                 });
             }
-            Self::normalize(&mut profile, &mut logs);
+            Self::normalize_lazy(&mut profile, &mut logs);
             return Scaled { profile, logs };
         }
         let [mut profile, right] = children.map(|(v, length)| {
@@ -1090,7 +1206,11 @@ impl Pruning<'_> {
             self.project(v, length, Some(&child.profile))
         });
         profile.component_mul_assign(&right);
-        Self::normalize(&mut profile, &mut logs);
+        if cfg!(feature = "reference") {
+            Self::normalize(&mut profile, &mut logs);
+        } else {
+            Self::normalize_lazy(&mut profile, &mut logs);
+        }
         Scaled { profile, logs }
     }
 
@@ -1555,23 +1675,18 @@ impl Block {
                     let f0: [f64; 4] = std::array::from_fn(|i| (lambda[i] * x * c.rate).exp());
                     let f1: [f64; 4] = std::array::from_fn(|i| f0[i] * lambda[i] * c.rate);
                     let f2: [f64; 4] = std::array::from_fn(|i| f1[i] * lambda[i] * c.rate);
-                    let data = c.coeff.as_slice();
-                    for j in 0..len {
-                        let base = 4 * j;
-                        let c0 = data[base];
-                        let c1 = data[base + 1];
-                        let c2 = data[base + 2];
-                        let c3 = data[base + 3];
-                        let vp = c0 * f0[0] + c1 * f0[1] + c2 * f0[2] + c3 * f0[3];
-                        if !(vp > 0. && vp.is_finite()) {
-                            return None;
-                        }
-                        let vd = c0 * f1[0] + c1 * f1[1] + c2 * f1[2] + c3 * f1[3];
-                        let vh = c0 * f2[0] + c1 * f2[1] + c2 * f2[2] + c3 * f2[3];
-                        let w = c.scale[j];
-                        p[j] += w * vp;
-                        d[j] += w * vd;
-                        h[j] += w * vh;
+                    let cols = c.coeff.as_slice().as_chunks::<4>().0;
+                    if !crate::simd::dna_edge_derivs(
+                        cols,
+                        &f0,
+                        &f1,
+                        &f2,
+                        &c.scale,
+                        &mut p[..len],
+                        &mut d[..len],
+                        &mut h[..len],
+                    ) {
+                        return None;
                     }
                     continue;
                 }
@@ -1891,7 +2006,11 @@ impl Block {
     fn from_dna_model(model: &str, data: Patterns, m: &crate::ml::Model) -> Self {
         let mut blk = Self::new(model, data);
         blk.pi = m.pi.as_slice().to_vec();
-        blk.rates = m.rates.to_vec();
+        // ml::Model stores upper-triangle order [AC, AG, AT, CG, CT, GT],
+        // whereas linked::Kernel uses lower-triangle order [AC, AG, CG, AT, CT, GT].
+        blk.rates = vec![
+            m.rates[0], m.rates[1], m.rates[3], m.rates[2], m.rates[4], m.rates[5],
+        ];
         blk.alpha = m.alpha;
         blk.pinv = m.pinv;
         blk.rebuild_single_kernel();
@@ -5416,4 +5535,23 @@ fn protein_fo_frequencies_improve_likelihood() {
     assert!(canonical("LG+F+FO").is_err());
     assert_eq!(canonical("JC69+FO").unwrap(), "F81+FO");
     assert_eq!(canonical("K80+FO").unwrap(), "HKY85+FO");
+}
+
+#[test]
+fn dna_block_from_ml_model_matches_exact_likelihood() {
+    let fasta = "\
+>a\nACGTTTGCAACCGGTTACGTTTGCAACCGGTTACGTTTGCAACCGGTT\n\
+>b\nACGTTTGCATCCGGTTACGTTTGCATCCGGTTACGTTTGCATCCGGTT\n\
+>c\nACATTTGCAACCGGTCACATTTGCAACCGGTCACATTTGCAACCGGTC\n\
+>d\nACATTCGCAACCGGTCACATTCGCAACCGGTCACATTCGCAACCGGTC\n\
+>e\nGCATTCGCAACCGGTCGCATTCGCAACCGGTCGCATTCGCAACCGGTC\n";
+    let d = Alignment::parse(fasta).unwrap().patterns(0);
+    let (t, m, score, _) = crate::ml::search(&d, "GTR+FO+G4", 1, false);
+    let blk = Block::from_dna_model("GTR+FO+G4", d, &m);
+    assert!(
+        (blk.score(&t) - score).abs() < 1e-8,
+        "linked {} vs ml {}",
+        blk.score(&t),
+        score
+    );
 }
