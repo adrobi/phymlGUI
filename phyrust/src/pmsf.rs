@@ -24,9 +24,30 @@ use std::{
     fmt::Write as FmtWrite,
     fs,
     io::{self, Write as IoWrite},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Instant,
 };
+
+static PMSF_CACHE_CONCURRENCY: AtomicUsize = AtomicUsize::new(0);
+
+struct PmsfCacheScope(usize);
+
+impl PmsfCacheScope {
+    fn enter(active: usize) -> Self {
+        let n = active.max(1);
+        PMSF_CACHE_CONCURRENCY.fetch_add(n, Ordering::Relaxed);
+        Self(n)
+    }
+}
+
+impl Drop for PmsfCacheScope {
+    fn drop(&mut self) {
+        PMSF_CACHE_CONCURRENCY.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone)]
 struct SiteEigen {
@@ -580,11 +601,17 @@ impl PmsfBlock {
 
     fn make_caches(&self, tree: &Tree) -> Vec<Option<PmsfCache>> {
         let classes = self.var_classes();
+        let cached_slots = 3usize.saturating_mul(tree.n.saturating_sub(2)).max(1) * classes.len();
         let bytes = self
             .n_sites
             .saturating_mul(168)
-            .saturating_mul(tree.edges.len() * 2 * classes.len());
-        let limit = 256 * 1024 * 1024 / rayon::current_num_threads().max(1);
+            .saturating_mul(cached_slots);
+        let budget_mib = std::env::var("PHYRUST_CACHE_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(512);
+        let active = PMSF_CACHE_CONCURRENCY.load(Ordering::Relaxed).max(1);
+        let limit = budget_mib.saturating_mul(1024 * 1024) / active;
         let enable = !cfg!(feature = "reference") && bytes < limit;
         classes
             .iter()
@@ -1653,6 +1680,7 @@ pub fn run(args: &Args, now: Instant) -> Result<(), Box<dyn std::error::Error>> 
 
     let runs: Vec<(Tree, PmsfBlock, f64)> = if starts.len() > 1 && rayon::current_num_threads() > 1
     {
+        let _scope = PmsfCacheScope::enter(starts.len().min(rayon::current_num_threads()));
         starts
             .into_par_iter()
             .enumerate()

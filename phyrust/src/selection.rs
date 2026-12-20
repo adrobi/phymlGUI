@@ -71,6 +71,7 @@ pub fn fit(d: &Patterns, request: &str, starts: usize, spr: bool) -> Result<Fit,
         vec![request.to_owned()]
     };
     let evaluated: Vec<_> = if names.len() > 1 && rayon::current_num_threads() > 1 {
+        let _scope = crate::ml::DnaCacheScope::enter(names.len().min(rayon::current_num_threads()));
         names
             .into_par_iter()
             .map(|name| {

@@ -1,9 +1,30 @@
 use crate::{data::Patterns, tree::Tree};
 use nalgebra::{Matrix4, Vector4};
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 type Matrix = Matrix4<f64>;
 type Vector = Vector4<f64>;
+
+static DNA_CACHE_CONCURRENCY: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct DnaCacheScope(usize);
+
+impl DnaCacheScope {
+    pub(crate) fn enter(active: usize) -> Self {
+        let n = active.max(1);
+        DNA_CACHE_CONCURRENCY.fetch_add(n, Ordering::Relaxed);
+        Self(n)
+    }
+}
+
+impl Drop for DnaCacheScope {
+    fn drop(&mut self) {
+        DNA_CACHE_CONCURRENCY.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
 
 type ScoreBuf = (Vec<[f64; 4]>, Vec<f64>);
 
@@ -1348,11 +1369,17 @@ impl Tree {
         }
     }
     fn configure_cache(&self, n_sites: usize, p: &mut [Class], accelerated: bool) {
-        // Bound cached vectors for both local refits and full sweeps.
-        let bytes = n_sites
-            .saturating_mul(40)
-            .saturating_mul(self.edges.len() * 2 * p.len());
-        let limit = 256 * 1024 * 1024 / rayon::current_num_threads();
+        // Only internal endpoints (u >= self.n) allocate a Profile: 3*n - 6 slots per class.
+        // Shared read-only across candidate moves via Arc<Profile>, so divide budget by active
+        // concurrent searches/models rather than total thread count.
+        let cached_slots = 3usize.saturating_mul(self.n.saturating_sub(2)).max(1) * p.len();
+        let bytes = n_sites.saturating_mul(40).saturating_mul(cached_slots);
+        let budget_mib = std::env::var("PHYRUST_CACHE_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(512);
+        let active = DNA_CACHE_CONCURRENCY.load(Ordering::Relaxed).max(1);
+        let limit = budget_mib.saturating_mul(1024 * 1024) / active;
         for class in p {
             class.accelerated = accelerated;
             if accelerated && bytes < limit {
@@ -1795,6 +1822,7 @@ pub fn search_seeded(
         .enumerate()
         .collect();
     let runs: Vec<(Tree, Model, f64)> = if starts.len() > 1 && rayon::current_num_threads() > 1 {
+        let _scope = DnaCacheScope::enter(starts.len().min(rayon::current_num_threads()));
         starts
             .into_par_iter()
             .map(|(i, start)| optimize(d, &flat, name, start, spr, seed.wrapping_add(i as u64)))

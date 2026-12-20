@@ -2537,7 +2537,10 @@ fn polish(tree: &mut Tree, b: &[Block], score: &mut f64) {
 // then re-fit all seven edges and recompute likelihood from scratch.
 fn paired_protein(tree: &Tree, blocks: &[Block], score: f64) -> Option<(Tree, f64)> {
     let moves = tree.pair_moves(if tree.n >= 1000 { 16 } else { usize::MAX });
-    let workers = ranking_workers(blocks, 4);
+    let available = cache_budget_mib(2) as u128 * 1024 * 1024 / blocks[0].concurrent_starts as u128;
+    let workers = ranking_workers(blocks, usize::MAX)
+        .min((available / cache_bytes(blocks).max(1)).max(1) as usize)
+        .min(moves.len().max(1));
     let span = moves.len().div_ceil(workers).max(1);
     let mut ranked: Vec<_> = moves
         .par_chunks(span)
@@ -2637,7 +2640,10 @@ struct SprWorkspace {
 impl SprWorkspace {
     fn new(blocks: &[Block]) -> Self {
         let bytes = cache_bytes(blocks).max(1);
-        let workers = ranking_workers(blocks, 4).min(((256 * 1024 * 1024 / bytes).max(1)) as usize);
+        let available =
+            cache_budget_mib(2) as u128 * 1024 * 1024 / blocks[0].concurrent_starts as u128;
+        let workers =
+            ranking_workers(blocks, usize::MAX).min(((available / bytes).max(1)) as usize);
         Self {
             slots: (0..workers).map(|_| cache(blocks, workers)).collect(),
         }
@@ -3050,10 +3056,10 @@ fn blocks(a: &Alignment, parts: &[Part], rep: u64) -> Vec<Block> {
 }
 
 fn start_width(count: usize, threads: usize, bytes: u128) -> usize {
-    let workers = threads.min(4);
-    let per_start = bytes.max(1) * workers as u128;
-    let budget = (256 * 1024 * 1024 / per_start).max(1) as usize;
-    count.min(threads).min(4).min(budget)
+    let budget_bytes = cache_budget_mib(2) as u128 * 1024 * 1024;
+    let per_start = bytes.max(1).saturating_mul(2);
+    let budget = (budget_bytes / per_start).max(1) as usize;
+    count.min(threads).min(budget).max(1)
 }
 
 fn optimize_part_rates(t: &mut Tree, blocks: &mut [Block]) {
@@ -5107,10 +5113,11 @@ fn protein_start_streams_preserve_nj_and_prefix() {
 #[test]
 fn start_batches_respect_thread_and_profile_limits() {
     let mib = 1024 * 1024;
-    assert_eq!(start_width(16, 16, mib), 4);
+    assert_eq!(start_width(16, 16, mib), 16);
+    assert_eq!(start_width(8, 8, mib), 8);
     assert_eq!(start_width(3, 2, mib), 2);
-    assert_eq!(start_width(16, 4, 32 * mib), 2);
-    assert_eq!(start_width(16, 4, 65 * mib), 1);
+    assert_eq!(start_width(16, 8, 32 * mib), 4);
+    assert_eq!(start_width(16, 8, 129 * mib), 1);
     assert_eq!(start_width(1, 16, 1), 1);
 }
 
@@ -5147,24 +5154,27 @@ fn parallel_protein_starts_preserve_order_and_winner() {
 
 #[test]
 fn ranking_slots_are_shared_by_the_batch() {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap()
-        .install(|| {
-            let mut b = [Block::new(
-                "LG+G4",
-                Patterns {
-                    n: 6,
-                    columns: vec![(vec![1, 2, 4, 8, 16, 32], 1)],
-                },
-            )];
-            for (active, expected) in [(1, 4), (2, 2), (3, 1), (4, 1), (1, 4)] {
-                b[0].concurrent_starts = active;
-                assert_eq!(ranking_workers(&b, usize::MAX), expected);
-                assert_eq!(SprWorkspace::new(&b).slots.len(), expected);
-            }
-        });
+    for threads in [4, 8] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                let mut b = [Block::new(
+                    "LG+G4",
+                    Patterns {
+                        n: 6,
+                        columns: vec![(vec![1, 2, 4, 8, 16, 32], 1)],
+                    },
+                )];
+                for active in [1, 2, 4, threads] {
+                    let expected = (threads / active).max(1);
+                    b[0].concurrent_starts = active;
+                    assert_eq!(ranking_workers(&b, usize::MAX), expected);
+                    assert_eq!(SprWorkspace::new(&b).slots.len(), expected);
+                }
+            });
+    }
 }
 
 #[test]
