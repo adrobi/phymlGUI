@@ -2886,31 +2886,41 @@ fn adaptive_spr(tree: &mut Tree, b: &[Block], score: &mut f64) {
     }
 }
 
-/// Iterated multi-radius SPR + batch-NNI polishing for short, noisy multi-taxon
-/// protein domains (e.g. Pfam domains with many taxa and <= 400 unique patterns)
-/// where shallow 8-round SPR leaves substantial likelihood on the table.
+/// Iterated wide-radius lazy SPR + stochastic NNI ratchet escape for short, noisy
+/// multi-taxon protein domains (e.g. Pfam domains with many taxa and <= 400 unique
+/// patterns) where shallow SPR leaves substantial likelihood on the table.
 fn deep_protein_spr(tree: &mut Tree, b: &mut [Block], score: &mut f64, seed: u64) {
-    const BANDS: [(usize, usize); 3] = [(2, 4), (2, 8), (5, 16)];
+    const BANDS: [(usize, usize); 3] = [(2, 4), (5, 10), (11, 24)];
     let mut rng = StdRng::seed_from_u64(seed);
-    for cycle in 0..2 {
-        let start_score = *score;
+    let run_spr_cycle = |tree: &mut Tree,
+                         b: &mut [Block],
+                         score: &mut f64,
+                         rng: &mut StdRng,
+                         limit: usize,
+                         max_steps: usize|
+     -> usize {
         let mut workspace = SprWorkspace::new(b);
         let mut band = 0usize;
         let mut accepted = 0usize;
-        for _ in 0..28 {
+        for _ in 0..max_steps {
             if band >= BANDS.len() {
                 break;
             }
             let (lo, hi) = BANDS[band];
-            let mut trials = tree.spr_band(lo, hi, 384, &mut rng);
+            let mut trials = tree.spr_band(lo, hi, limit, rng);
+            if trials.is_empty() {
+                band += 1;
+                continue;
+            }
             let estimates = workspace.rank(b, &mut trials);
+            let cutoff = *score - 4.0;
             let mut order: Vec<usize> = (0..estimates.len())
-                .filter(|&i| estimates[i].is_finite())
+                .filter(|&i| estimates[i].is_finite() && estimates[i] >= cutoff)
                 .collect();
             order.sort_by(|&i, &j| estimates[j].total_cmp(&estimates[i]));
             let mut best: Option<(Tree, f64)> = None;
             let mut high = *score;
-            for idx in order.into_iter().take(12) {
+            for idx in order.into_iter().take(20) {
                 let (trial, cut) = &mut trials[idx];
                 workspace.refit(b, trial, *cut);
                 let value: f64 = b.iter().map(|x| x.score(trial)).sum();
@@ -2923,14 +2933,20 @@ fn deep_protein_spr(tree: &mut Tree, b: &mut [Block], score: &mut f64, seed: u64
                 *tree = winner;
                 *score = value;
                 accepted += 1;
-                polish(tree, b, score);
+                if accepted.is_multiple_of(3) {
+                    polish(tree, b, score);
+                }
                 band = 0;
             } else {
+                if accepted > 0 && band == 0 {
+                    polish(tree, b, score);
+                }
                 band += 1;
             }
         }
         drop(workspace);
         if accepted > 0 {
+            polish(tree, b, score);
             for x in b.iter_mut() {
                 x.update(tree);
             }
@@ -2942,8 +2958,49 @@ fn deep_protein_spr(tree: &mut Tree, b: &mut [Block], score: &mut f64, seed: u64
                 *score = exact;
             }
         }
-        if cycle == 0 && *score - start_score < 1.0 {
+        accepted
+    };
+
+    // Phase A: Wide-radius lazy SPR cycles until convergence.
+    for _ in 0..4 {
+        let start_score = *score;
+        let accepted = run_spr_cycle(tree, b, score, &mut rng, 1536, 60);
+        if accepted == 0 || *score - start_score < 0.5 {
             break;
+        }
+    }
+
+    // Phase B: Stochastic NNI perturbation ratchet (3 escape rounds) to jump local valleys.
+    let k_pert = (tree.n / 5).clamp(4, 16);
+    for _ in 0..3 {
+        let mut trial = tree.clone();
+        let internal = dfs_internal_edges(&trial);
+        if internal.is_empty() {
+            break;
+        }
+        for _ in 0..k_pert {
+            let e = internal[rng.gen_range(0..internal.len())];
+            let mut alts = trial.around(e);
+            if !alts.is_empty() {
+                let pick = rng.gen_range(0..alts.len());
+                let (mut next, _) = alts.swap_remove(pick);
+                if next.edges[e].length < 1e-4 {
+                    next.edges[e].length = 0.005;
+                }
+                trial = next;
+            }
+        }
+        sweep(&mut trial, b);
+        let mut t_score: f64 = b.iter().map(|x| x.score(&trial)).sum();
+        polish(&mut trial, b, &mut t_score);
+        let mut tb = b.to_vec();
+        run_spr_cycle(&mut trial, &mut tb, &mut t_score, &mut rng, 768, 24);
+        if t_score.is_finite() && t_score > *score + 1e-4 {
+            *tree = trial;
+            b.clone_from_slice(&tb);
+            *score = t_score;
+            // Polish the newly discovered better basin.
+            run_spr_cycle(tree, b, score, &mut rng, 1536, 30);
         }
     }
 }
