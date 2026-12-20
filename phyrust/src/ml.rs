@@ -57,7 +57,7 @@ pub struct Model {
     pub alpha: Option<f64>,
     pub pinv: Option<f64>,
     pub opt_freqs: bool,
-    dimensions: usize,
+    groups: &'static [&'static [usize]],
     lambda: Vector,
     left_ev: Matrix,
     right_ev: Matrix,
@@ -69,7 +69,12 @@ impl Model {
         let opt_freqs = name.split('+').skip(1).any(|m| m == "FO");
         let name = name.split('+').next().unwrap();
         let mut pi = Vector::repeat(0.25);
-        if opt_freqs || matches!(name, "HKY85" | "GTR" | "F81" | "TN93") {
+        if opt_freqs
+            || matches!(
+                name,
+                "HKY85" | "GTR" | "F81" | "TN93" | "K81UF" | "TIM2" | "TIM3" | "TVM"
+            )
+        {
             let mut counts = Vector::zeros();
             for (col, w) in &data.columns {
                 for b in col {
@@ -82,18 +87,25 @@ impl Model {
             counts.apply(|x: &mut f64| *x = x.max(1e-6));
             pi = counts / counts.sum();
         }
+        // Upper-triangle rate order: 0=AC, 1=AG, 2=AT, 3=CG, 4=CT, 5=GT (= 1.0 reference).
+        let groups: &'static [&'static [usize]] = match name {
+            "JC69" | "F81" => &[],
+            "K80" | "HKY85" => &[&[1, 4]],
+            "K81" | "K81UF" => &[&[1, 4], &[2, 3]],
+            "TN93" => &[&[1], &[4]],
+            "TIM2" => &[&[0, 2], &[1], &[4]],
+            "TIM3" => &[&[0, 3], &[1], &[4]],
+            "TVM" => &[&[0], &[2], &[3], &[1, 4]],
+            "SYM" | "GTR" => &[&[0], &[1], &[2], &[3], &[4]],
+            _ => &[&[1, 4]],
+        };
         let mut model = Self {
             pi,
             alpha,
             pinv,
             opt_freqs,
             rates: [1.; 6],
-            dimensions: match name {
-                "JC69" | "F81" => 0,
-                "TN93" => 2,
-                "GTR" => 5,
-                _ => 1,
-            },
+            groups,
             lambda: Vector::zeros(),
             left_ev: Matrix::identity(),
             right_ev: Matrix::identity(),
@@ -156,18 +168,11 @@ impl Model {
         p
     }
     fn rate_index(&self, i: usize) -> usize {
-        match self.dimensions {
-            1 => 1,
-            2 => [1, 4][i],
-            _ => i,
-        }
+        self.groups[i][0]
     }
     fn set(&mut self, i: usize, x: f64) {
-        if self.dimensions == 1 {
-            self.rates[1] = x;
-            self.rates[4] = x;
-        } else {
-            self.rates[self.rate_index(i)] = x;
+        for &idx in self.groups[i] {
+            self.rates[idx] = x;
         }
         self.decompose();
     }
@@ -186,41 +191,26 @@ impl Model {
         self.pi /= self.pi.sum();
         self.decompose();
     }
-    fn scale_gtr_rates(&mut self, factor: f64) {
-        for r in &mut self.rates[..5] {
-            *r = (*r * factor).clamp(1e-3, 100.0);
+    fn scale_free_rates(&mut self, factor: f64) {
+        for group in self.groups {
+            for &idx in *group {
+                self.rates[idx] = (self.rates[idx] * factor).clamp(1e-3, 100.0);
+            }
         }
         self.decompose();
     }
     fn optimize_params(&mut self, tree: &Tree, flat: &FlatDna, n: usize, coarse: bool) -> f64 {
         let mut cur = tree.score_flat(flat, self, n);
         let start = cur;
+        let complex = self.groups.len() >= 3 || self.opt_freqs;
         let (tol, max_iter, max_cycles, stop_gain) = if coarse {
-            (
-                1e-3,
-                14,
-                if self.dimensions == 5 || self.opt_freqs {
-                    2
-                } else {
-                    1
-                },
-                5e-2,
-            )
+            (1e-3, 14, if complex { 2 } else { 1 }, 5e-2)
         } else {
-            (
-                2e-4,
-                16,
-                if self.dimensions == 5 || self.opt_freqs {
-                    3
-                } else {
-                    1
-                },
-                5e-3,
-            )
+            (2e-4, 16, if complex { 3 } else { 1 }, 5e-3)
         };
         for _ in 0..max_cycles {
             let before = cur;
-            for i in 0..self.dimensions {
+            for i in 0..self.groups.len() {
                 let x = self.rates[self.rate_index(i)];
                 let opt = maximize_local(x, 0.01, 100., tol, max_iter, |v| {
                     let mut trial = self.clone();
@@ -229,15 +219,15 @@ impl Model {
                 });
                 self.set(i, opt);
             }
-            if self.dimensions == 5 {
-                // Jointly rescale the 5 free GTR rates relative to the fixed GT=1.0 reference,
-                // avoiding coordinate-descent zig-zagging when GT is small.
+            if self.groups.len() >= 2 {
+                // Jointly rescale all free rate groups relative to the fixed reference rate(s),
+                // eliminating coordinate-descent zig-zagging on GTR, SYM, TVM, TIM2, TIM3, TN93, K81.
                 let opt_s = maximize_local(1.0, 0.02, 50.0, tol, max_iter, |s| {
                     let mut trial = self.clone();
-                    trial.scale_gtr_rates(s);
+                    trial.scale_free_rates(s);
                     tree.score_flat(flat, &trial, n)
                 });
-                self.scale_gtr_rates(opt_s);
+                self.scale_free_rates(opt_s);
             }
             if self.opt_freqs {
                 for k in 0..4 {

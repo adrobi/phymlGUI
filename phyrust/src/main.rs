@@ -79,6 +79,9 @@ struct Args {
     /// Load per-site amino-acid equilibrium frequencies (IQ-TREE .sitefreq format) for PMSF.
     #[arg(long)]
     sitefreq: Option<String>,
+    /// Load a custom 20-state empirical amino-acid matrix in PAML/QMaker format (use with --model CUSTOM[+F/+FO/+G4/+R.../+C60+PMSF]).
+    #[arg(long)]
+    matrix: Option<String>,
     /// Skip writing the quartet site concordance and composition reports.
     #[arg(long)]
     no_signals: bool,
@@ -109,16 +112,36 @@ fn parse_model(value: &str) -> Result<String, String> {
         }
         return Ok(canon);
     }
-    if matches!(base, "JC69" | "K80" | "HKY85" | "GTR" | "F81" | "TN93") {
+    if matches!(
+        base,
+        "JC69"
+            | "K80"
+            | "HKY85"
+            | "GTR"
+            | "F81"
+            | "TN93"
+            | "K81"
+            | "K81UF"
+            | "TIM2"
+            | "TIM3"
+            | "TVM"
+            | "SYM"
+    ) {
         Ok(canon)
     } else {
-        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, AUTO-FULL(-BIC/-AIC/-AICc), PARTITIONED, DNA (JC69, K80, HKY85, F81, TN93, GTR, UNREST), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam) with optional +C10/+C20/+C60, +W, +PMSF, +F/+FO, +I, +G4 or +R2/+R3/+R4".into())
+        Err("expected AUTO-AIC, AUTO-AICc, AUTO-BIC, AUTO-FULL(-BIC/-AIC/-AICc), PARTITIONED, DNA (JC69, K80, F81, HKY85, K81, K81UF, TN93, TIM2, TIM3, TVM, SYM, GTR, UNREST), or protein (LG, WAG, POISSON, LGWAG, JTT, VT, mtREV, cpREV, Q.pfam, CUSTOM with --matrix) with optional +C10/+C20/+C60, +W, +PMSF, +F/+FO, +I, +G4 or +R2/+R3/+R4".into())
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let now = Instant::now();
+    if let Some(ref matrix_path) = args.matrix {
+        linked::matrices::load_custom_file(matrix_path)?;
+    }
+    if args.model.split('+').next() == Some("CUSTOM") && !linked::matrices::has_custom_table() {
+        return Err("--model CUSTOM requires --matrix <PAML_DAT_FILE>".into());
+    }
     if args.guided && (!linked::protein(&args.model) || args.search != "SPR" || args.nj_only) {
         return Err("--guided requires explicit protein model and --search SPR".into());
     }

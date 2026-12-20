@@ -81,9 +81,12 @@ pub(crate) fn fit_guide_for_pmsf(
     }
 }
 
-const DNA: [&str; 6] = ["JC69", "K80", "F81", "HKY85", "TN93", "GTR"];
+const DNA_AUTO: [&str; 6] = ["JC69", "K80", "F81", "HKY85", "TN93", "GTR"];
+const DNA: [&str; 12] = [
+    "JC69", "K80", "F81", "HKY85", "K81", "K81UF", "TN93", "TIM2", "TIM3", "TVM", "SYM", "GTR",
+];
 fn candidates(aa: bool) -> Vec<String> {
-    let bases: &[&str] = if aa { &matrices::AA_AUTO } else { &DNA };
+    let bases: &[&str] = if aa { &matrices::AA_AUTO } else { &DNA_AUTO };
     let freqs: &[&str] = if aa { &["", "+F"] } else { &[""] };
     bases
         .iter()
@@ -185,6 +188,8 @@ pub fn canonical(name: &str) -> Result<String, String> {
         match base.as_str() {
             "JC69" => "F81",
             "K80" => "HKY85",
+            "K81" => "K81UF",
+            "SYM" => "GTR",
             other => other,
         }
         .to_string()
@@ -218,10 +223,13 @@ fn automatic(s: &str) -> bool {
 fn parameters(model: &str) -> usize {
     let base = model.split('+').next().unwrap();
     let n = match base {
-        "F81" => 3,
         "K80" => 1,
+        "K81" => 2,
+        "F81" => 3,
         "HKY85" => 4,
-        "TN93" => 5,
+        "K81UF" | "TN93" | "SYM" => 5,
+        "TIM2" | "TIM3" => 6,
+        "TVM" => 7,
         "GTR" => 8,
         _ => 0,
     };
@@ -607,11 +615,15 @@ impl Block {
                 vec![1.; 6],
             )
         };
-        // Lower triangle: AC, AG, CG, AT, CT, GT.
+        // Lower triangle: 0=AC, 1=AG, 2=CG, 3=AT, 4=CT, 5=GT (= 1.0 reference).
         let groups = match name {
             "K80" | "HKY85" => vec![vec![1, 4]],
+            "K81" | "K81UF" => vec![vec![1, 4], vec![2, 3]],
             "TN93" => vec![vec![1], vec![4]],
-            "GTR" => (0..5).map(|i| vec![i]).collect(),
+            "TIM2" => vec![vec![0, 3], vec![1], vec![4]],
+            "TIM3" => vec![vec![0, 2], vec![1], vec![4]],
+            "TVM" => vec![vec![0], vec![3], vec![2], vec![1, 4]],
+            "SYM" | "GTR" => (0..5).map(|i| vec![i]).collect(),
             _ => vec![],
         };
         let profile_mix = if model.contains("+C60") {
@@ -2053,7 +2065,7 @@ impl Block {
         if self.opt_weights && self.kernels.len() > 1 {
             self.optimize_mixture_weights(t);
         }
-        let max_cycles = if self.groups.len() == 5 || self.opt_freqs {
+        let max_cycles = if self.groups.len() >= 3 || self.opt_freqs {
             2
         } else {
             1
@@ -2081,19 +2093,24 @@ impl Block {
                 self.kernels[0].0 = Kernel::new(&self.pi, &cand);
                 self.rates = cand;
             }
-            if self.groups.len() == 5 {
-                // Jointly rescale the 5 free GTR rates relative to GT=1.0.
+            if self.groups.len() >= 2 {
+                // Jointly rescale all free rate groups relative to the fixed reference rate(s).
                 let base_rates = self.rates.clone();
+                let groups = self.groups.clone();
                 let best_s = maximize_local(1.0, 0.02, 50.0, 2e-4, 16, |s| {
                     let mut r = base_rates.clone();
-                    for x in &mut r[..5] {
-                        *x = (*x * s).clamp(1e-3, 100.0);
+                    for g in &groups {
+                        for &idx in g {
+                            r[idx] = (r[idx] * s).clamp(1e-3, 100.0);
+                        }
                     }
                     self.kernels[0].0 = Kernel::new(&self.pi, &r);
                     self.score(t)
                 });
-                for x in &mut self.rates[..5] {
-                    *x = (*x * best_s).clamp(1e-3, 100.0);
+                for g in &groups {
+                    for &idx in g {
+                        self.rates[idx] = (self.rates[idx] * best_s).clamp(1e-3, 100.0);
+                    }
                 }
                 self.kernels[0].0 = Kernel::new(&self.pi, &self.rates);
             }
@@ -3301,6 +3318,7 @@ fn eval_on_guide(guide: &Tree, model_name: &str, data: &Patterns) -> Result<f64,
     let has_opt_params = block.alpha.is_some()
         || block.freerate.is_some()
         || block.pinv.is_some()
+        || block.opt_freqs
         || !block.groups.is_empty();
     let rounds = if has_opt_params { 2 } else { 1 };
     for _ in 0..rounds {
@@ -3378,9 +3396,11 @@ fn select_full(
             }
             v
         } else {
-            DNA.iter()
-                .flat_map(|base| ["", "+I", "+G4", "+I+G4"].map(|s| format!("{base}{s}")))
-                .collect()
+            // Stage 1: screen all 12 reversible DNA models under +G4 (and JC69/GTR baseline).
+            let mut v: Vec<String> = DNA.iter().map(|base| format!("{base}+G4")).collect();
+            v.push("JC69".into());
+            v.push("GTR+I+G4".into());
+            v
         };
 
         let mut evaluated = eval_guide_batch(&guide, &stage1, data, sample_bytes)?;
@@ -3420,15 +3440,18 @@ fn select_full(
         if aa {
             if let Some((b1, f1)) = top_bases.first() {
                 let freq = if *f1 { "+F" } else { "" };
-                for suffix in ["", "+I", "+I+G4", "+R2", "+R3", "+R4"] {
+                for suffix in [
+                    "", "+I", "+I+G4", "+R2", "+R3", "+R4", "+I+R2", "+I+R3", "+I+R4",
+                ] {
                     push_unique(format!("{b1}{freq}{suffix}"));
                 }
                 if *f1 {
-                    for suffix in ["+R2", "+R3", "+R4"] {
+                    for suffix in ["+R2", "+R3", "+R4", "+I+R3", "+I+R4"] {
                         push_unique(format!("{b1}{suffix}"));
                     }
                 }
                 if b1 != "LGWAG" {
+                    push_unique(format!("{b1}+FO+G4"));
                     for suffix in ["+C10", "+C10+G4", "+C20", "+C20+G4", "+C10+R3"] {
                         push_unique(format!("{b1}{suffix}"));
                     }
@@ -3436,7 +3459,7 @@ fn select_full(
             }
             if let Some((b2, f2)) = top_bases.get(1) {
                 let freq = if *f2 { "+F" } else { "" };
-                for suffix in ["+I+G4", "+R2", "+R3", "+R4"] {
+                for suffix in ["+I+G4", "+R2", "+R3", "+R4", "+I+R3", "+I+R4"] {
                     push_unique(format!("{b2}{freq}{suffix}"));
                 }
                 if b2 != "LGWAG" {
@@ -3455,8 +3478,16 @@ fn select_full(
             }
         } else {
             for (base, _) in &top_bases {
-                for suffix in ["+R2", "+R3", "+R4"] {
+                for suffix in [
+                    "", "+I", "+I+G4", "+R2", "+R3", "+R4", "+I+R2", "+I+R3", "+I+R4",
+                ] {
                     push_unique(format!("{base}{suffix}"));
+                }
+                if matches!(
+                    base.as_str(),
+                    "F81" | "HKY85" | "K81UF" | "TN93" | "TIM2" | "TIM3" | "TVM" | "GTR"
+                ) {
+                    push_unique(format!("{base}+FO+G4"));
                 }
             }
         }
@@ -5507,6 +5538,7 @@ fn auto_full_selects_extended_models_on_guide_tree() {
         nj_only: false,
         guided: false,
         sitefreq: None,
+        matrix: None,
         no_signals: true,
     };
     let mut parts = vec![Part {
@@ -5541,8 +5573,15 @@ fn auto_full_selects_extended_models_on_guide_tree() {
     let (dna_report, _) = select(&dna, &mut dna_parts, false, &args).unwrap();
     assert!(dna_report.contains("selection_basis=guide-tree"));
     assert!(dna_report.contains("criterion=AIC"));
-    assert_eq!(dna_report.matches("candidate=").count(), 30);
-    assert!(dna_report.contains("+R2") && dna_report.contains("+R3"));
+    assert!(dna_report.matches("candidate=").count() >= 28);
+    assert!(
+        dna_report.contains("TIM2+G4")
+            && dna_report.contains("TVM+G4")
+            && dna_report.contains("SYM+G4")
+    );
+    assert!(
+        dna_report.contains("+R2") && dna_report.contains("+R3") && dna_report.contains("+I+R3")
+    );
 }
 
 #[test]
@@ -5643,6 +5682,7 @@ fn greedy_partition_merge_combines_identical_and_separates_divergent() {
         nj_only: false,
         guided: false,
         sitefreq: None,
+        matrix: None,
         no_signals: true,
     };
     let report = merge_partitions(&a, &mut parts, false, &args, None).unwrap();

@@ -19,9 +19,12 @@ impl Criteria {
             + match name.split('+').next().unwrap() {
                 "JC69" => 0,
                 "K80" => 1,
-                "HKY85" => 4,
+                "K81" => 2,
                 "F81" => 3,
-                "TN93" => 5,
+                "HKY85" => 4,
+                "K81UF" | "TN93" | "SYM" => 5,
+                "TIM2" | "TIM3" => 6,
+                "TVM" => 7,
                 "GTR" => 8,
                 _ => unreachable!(),
             }
